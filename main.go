@@ -1,26 +1,39 @@
-// cueticule is a thin, queryable skin over a CUE knowledge base.
+// cueticule makes an agent aware of how a CUE knowledge base (KB) is
+// organized and typed, so it can run meaningful queries and greps.
 //
 // Usage:
 //
-//	cueticule index [-pkg name] [-cuepkg name] [-o file] <dir>
+//	cueticule index [-pkg name] [-cuepkg name] [-depth n] [-o file] <dir|file>
 //	cueticule query [-pkg name] [-f termfile] <dir|file> [term]
+//	cueticule guide
 //
-// index writes a self-described CUE index of the KB (schema + data).
-// query unifies a CUE term with the whole KB and prints the result, projected
-// onto the shape of the term. Because the index is itself a CUE package, query
-// works on the index file as well as on the KB.
+// index writes a map of the KB: its definitions (the types and their
+// taxonomy) and every path with its kind, value and declaration sites, one
+// per line. The map is CUE with its own schema.
+// query unifies a CUE term with the whole KB and prints the result,
+// projected onto the shape of the term. It works on the map as well.
+// guide prints the instructions for agents (skill/SKILL.md).
 package main
 
 import (
+	_ "embed"
 	"fmt"
 	"os"
 )
 
-const usage = `cueticule — a thin, queryable skin over a CUE knowledge base
+//go:embed skill/SKILL.md
+var guide string
+
+const usage = `cueticule — make an agent aware of how a CUE knowledge base is organized and typed
 
 usage:
-  cueticule index [-pkg name] [-cuepkg name] [-o file] <dir>
+  cueticule index [-pkg name] [-cuepkg name] [-depth n] [-o file] <dir|file>
   cueticule query [-pkg name] [-f termfile] <dir|file> [term]
+  cueticule guide
+
+index  writes a one-line-per-path map of the KB, in CUE
+query  unifies a CUE term with the KB (or with its map) and prints the answer
+guide  prints the instructions for agents (an agent skill)
 
 Run "cueticule <command> -h" for the options of a command.
 `
@@ -32,9 +45,11 @@ func main() {
 	}
 	switch os.Args[1] {
 	case "index":
-		runIndex(os.Args[2:])
+		os.Exit(runIndex(os.Args[2:]))
 	case "query":
 		os.Exit(runQuery(os.Args[2:]))
+	case "guide":
+		fmt.Print(guide)
 	case "-h", "-help", "--help", "help":
 		fmt.Print(usage)
 	default:
@@ -43,7 +58,7 @@ func main() {
 	}
 }
 
-func fatal(err error) {
+func fail(err error) int {
 	fmt.Fprintln(os.Stderr, "cueticule:", err)
-	os.Exit(1)
+	return 1
 }

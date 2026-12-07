@@ -1,610 +1,668 @@
-// The index subcommand walks a directory of CUE files belonging to one
-// package and writes an index of every declaration with its file:line
-// location, as CUE.
+// The index subcommand writes a map of the KB for an agent, as CUE.
 //
-// The output is a nested tree mirroring the KB (definitions, fields,
-// patterns, lets), preceded by its own schema (#Index, #Node, ...). The index
-// is therefore a valid, self-described CUE package: it can be vetted against
-// its schema, queried with "cueticule query", and indexed again.
+// The map has one line per path, so it can be read top to bottom, grepped,
+// and queried with "cueticule query". It merges two passes:
 //
-// The index is built from syntax only (no evaluation), so it is fast and still
-// works on files that do not evaluate cleanly.
+//   - syntax (syntax.go): where each path is declared, and which definitions
+//     each declaration is unified with. It always works, even on files that
+//     do not evaluate;
+//   - evaluation: the effective kind and value of each path, including the
+//     fields that definitions, patterns and comprehensions add.
+//
+// If the KB does not evaluate, the index holds the syntax pass and the errors.
 package main
 
 import (
-	"bufio"
 	_ "embed"
 	"flag"
 	"fmt"
-	"io"
-	"io/fs"
 	"os"
 	"path/filepath"
-	"sort"
-	"strconv"
 	"strings"
 
+	"cuelang.org/go/cue"
 	"cuelang.org/go/cue/ast"
+	"cuelang.org/go/cue/cuecontext"
+	"cuelang.org/go/cue/errors"
 	"cuelang.org/go/cue/format"
 	"cuelang.org/go/cue/literal"
-	"cuelang.org/go/cue/parser"
-	"cuelang.org/go/cue/token"
 )
 
-const maxSummary = 80
+//go:embed schema.cue
+var schema string
 
-// Kinds of path segments and of rows.
-const (
-	kField   = "field"
-	kDef     = "def"
-	kPattern = "pattern"
-	kLet     = "let"
-	kRef     = "ref"
-	kImport  = "import"
-)
-
-// seg is one step of a path, with the kind of declaration that introduces it.
-type seg struct {
-	name string
-	kind string
-}
-
-// row is one indexed declaration.
-type row struct {
-	kind       string
-	path       []seg
-	loc        string
-	value      string   // one-line summary of the value
-	constraint string   // "optional" or "required"
-	embeds     []string // defs only
-	target     string   // refs only
-	alias      string   // imports only
-	importPath string   // imports only
-}
-
-type parsed struct {
-	rel string
-	f   *ast.File
-}
-
-func runIndex(args []string) {
+func runIndex(args []string) int {
 	fs := flag.NewFlagSet("index", flag.ExitOnError)
 	pkg := fs.String("pkg", "", "package to index (default: the only package found)")
 	out := fs.String("o", "", "output file (default: stdout)")
 	cuePkg := fs.String("cuepkg", "kbindex", "package name of the generated CUE file")
+	depth := fs.Int("depth", 0, "only list paths up to this many labels (0: no limit)")
 	fs.Usage = func() {
-		fmt.Fprintf(os.Stderr, "usage: cueticule index [-pkg name] [-cuepkg name] [-o file] <dir>\n")
+		fmt.Fprintf(os.Stderr, "usage: cueticule index [-pkg name] [-cuepkg name] [-depth n] [-o file] <dir|file>\n")
 		fs.PrintDefaults()
 	}
 	fs.Parse(args)
 	if fs.NArg() != 1 {
 		fs.Usage()
-		os.Exit(2)
+		return 2
 	}
 
-	target, pfiles, err := load(fs.Arg(0), *pkg)
+	kf, err := load(fs.Arg(0), *pkg)
 	if err != nil {
-		fatal(err)
+		return fail(err)
 	}
+	for _, e := range kf.parseErrs {
+		fmt.Fprintln(os.Stderr, "warning:", e)
+	}
+	ix := buildIndex(kf, *depth)
+	if len(ix.errors) > 0 {
+		fmt.Fprintln(os.Stderr, "warning: the KB does not evaluate; the index holds declarations only")
+	}
+	text := ix.cue(*cuePkg)
 
-	ix := &indexer{}
-	var files []string
-	for _, p := range pfiles {
-		ix.rel = p.rel
-		ix.file(p.f)
-		files = append(files, p.rel)
+	if *out == "" {
+		fmt.Print(text)
+		return 0
 	}
-
-	var dst io.Writer = os.Stdout
-	if *out != "" {
-		fh, err := os.Create(*out)
-		if err != nil {
-			fatal(err)
-		}
-		defer fh.Close()
-		dst = fh
-	}
-	w := bufio.NewWriter(dst)
-	if err := writeCUE(w, *cuePkg, target, files, ix.rows); err != nil {
-		fatal(err)
-	}
-	if err := w.Flush(); err != nil {
-		fatal(err)
-	}
-}
-
-// load parses all .cue files under root and returns those of the chosen package.
-// root may also be a single .cue file.
-func load(root, pkg string) (string, []parsed, error) {
-	paths, err := collect(root)
-	if fi, statErr := os.Stat(root); statErr == nil && !fi.IsDir() {
-		root = filepath.Dir(root)
-	}
+	// Write next to the target, then rename, so a failure never leaves a
+	// truncated index behind.
+	tmp, err := os.CreateTemp(filepath.Dir(*out), ".cueticule-*")
 	if err != nil {
-		return "", nil, err
+		return fail(err)
 	}
-	byPkg := map[string][]parsed{}
-	for _, path := range paths {
-		f, err := parser.ParseFile(path, nil)
+	defer os.Remove(tmp.Name())
+	if _, err := tmp.WriteString(text); err != nil {
+		tmp.Close()
+		return fail(err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fail(err)
+	}
+	if err := os.Rename(tmp.Name(), *out); err != nil {
+		return fail(err)
+	}
+	return 0
+}
+
+// entry is one line of paths.
+type entry struct {
+	segs     []string
+	kind     string // evaluated kind, or the syntactic one if not evaluated
+	value    string // final value as CUE, when concrete and short
+	typ      string // constraint, when it says more than value
+	is       []string
+	via      string
+	optional bool
+	required bool
+	guard    []string
+	at       []site
+}
+
+// def is one line of defs.
+type def struct {
+	name       string
+	at         []string
+	embeds     []string
+	embeddedBy []string
+	fields     [][2]string // relative path, type
+	instances  []string
+}
+
+type index struct {
+	pkg     string
+	files   []string
+	byFile  map[string][]string
+	imports map[string][]string
+	impOrd  []string
+	errors  []string
+
+	defs     map[string]*def
+	defOrder []string
+	entries  map[string]*entry
+	tree     *trie
+	maxDepth int // paths deeper than this are not written (0: no limit)
+}
+
+func buildIndex(kf *kbFiles, maxDepth int) *index {
+	ix := &index{
+		pkg:     kf.pkg,
+		byFile:  map[string][]string{},
+		defs:    map[string]*def{},
+		entries: map[string]*entry{},
+		tree:    &trie{},
+	}
+	ix.errors = append(ix.errors, kf.parseErrs...)
+
+	sx := newSyntaxIndex()
+	for _, p := range kf.files {
+		ix.files = append(ix.files, p.rel)
+		sx.file(p.rel, p.f)
+	}
+	ix.imports, ix.impOrd = sx.imports, sx.impOrd
+
+	if len(kf.parseErrs) == 0 {
+		v, err := kf.eval(cuecontext.New())
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "warning: %s: %v\n", path, err)
-			if f == nil {
-				continue // nothing usable; partial ASTs are still indexed
-			}
-		}
-		rel, _ := filepath.Rel(root, path)
-		byPkg[f.PackageName()] = append(byPkg[f.PackageName()], parsed{filepath.ToSlash(rel), f})
-	}
-	if pkg == "" {
-		if len(byPkg) != 1 {
-			names := make([]string, 0, len(byPkg))
-			for n := range byPkg {
-				names = append(names, strconv.Quote(n))
-			}
-			sort.Strings(names)
-			return "", nil, fmt.Errorf("found packages %s; choose one with -pkg", strings.Join(names, ", "))
-		}
-		for n := range byPkg {
-			pkg = n
+			ix.errors = append(ix.errors, errorLines(err, kf)...)
+		} else {
+			ev := &evaluator{ix: ix}
+			ev.walk(v, nil)
 		}
 	}
-	pfiles, ok := byPkg[pkg]
-	if !ok {
-		return "", nil, fmt.Errorf("no files for package %q", pkg)
-	}
-	return pkg, pfiles, nil
+	ix.merge(sx)
+	ix.maxDepth = maxDepth
+	return ix
 }
 
-// collect returns all .cue files under root, sorted, skipping cue.mod and
-// directories starting with "." or "_" (which CUE also ignores).
-func collect(root string) ([]string, error) {
-	if fi, err := os.Stat(root); err == nil && !fi.IsDir() {
-		return []string{root}, nil
+// errorLines renders each error on one line, with KB-relative positions.
+func errorLines(err error, kf *kbFiles) []string {
+	base := kf.root
+	if fi, e := os.Stat(base); e == nil && !fi.IsDir() {
+		base = filepath.Dir(base)
 	}
-	var files []string
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		name := d.Name()
-		if d.IsDir() {
-			if path != root && (name == "cue.mod" || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_")) {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if strings.HasSuffix(name, ".cue") {
-			files = append(files, path)
-		}
-		return nil
-	})
-	sort.Strings(files)
-	return files, err
-}
-
-// ---------------------------------------------------------------------------
-// Indexing: syntax tree → rows
-
-type indexer struct {
-	rel  string // current file, relative to root
-	rows []row
-}
-
-func (ix *indexer) add(r row) { ix.rows = append(ix.rows, r) }
-
-func (ix *indexer) loc(p token.Pos) string { return fmt.Sprintf("%s:%d", ix.rel, p.Line()) }
-
-func (ix *indexer) file(f *ast.File) {
-	for spec := range f.ImportSpecs() {
-		path, _ := literal.Unquote(spec.Path.Value)
-		r := row{kind: kImport, importPath: path, loc: ix.loc(spec.Pos())}
-		if spec.Name != nil {
-			r.alias = spec.Name.Name
-		}
-		ix.add(r)
-	}
-	ix.decls(nil, f.Decls)
-}
-
-// decls indexes the declarations of a struct located at path.
-func (ix *indexer) decls(path []seg, decls []ast.Decl) {
-	for _, d := range decls {
-		switch d := d.(type) {
-		case *ast.Field:
-			ix.field(path, d)
-		case *ast.EmbedDecl:
-			ix.refs(path, d.Expr)
-			for _, s := range structsOf(d.Expr) {
-				ix.decls(path, s.Elts)
-			}
-		case *ast.Comprehension:
-			for _, c := range d.Clauses {
-				ix.refs(path, c)
-			}
-			for _, s := range structsOf(d.Value) {
-				ix.decls(path, s.Elts)
-			}
-		case *ast.LetClause:
-			sub := extend(path, seg{d.Ident.Name, kLet})
-			ix.add(row{kind: kLet, path: sub, loc: ix.loc(d.Pos()), value: summarize(d.Expr)})
-			ix.refs(sub, d.Expr)
-		}
-	}
-}
-
-func (ix *indexer) field(path []seg, f *ast.Field) {
-	label, pattern := labelString(f.Label)
-	kind := kField
-	switch {
-	case pattern:
-		kind = kPattern
-	case isDef(label):
-		kind = kDef
-	}
-	sub := extend(path, seg{label, kind})
-
-	switch {
-	case kind == kPattern:
-		ix.add(row{kind: kPattern, path: sub, loc: ix.loc(f.Pos()), value: summarize(f.Value)})
-	case kind == kDef:
-		loc := fmt.Sprintf("%s:%d-%d", ix.rel, f.Pos().Line(), f.End().Line())
-		ix.add(row{kind: kDef, path: sub, loc: loc, embeds: embedsOf(f.Value)})
-	case isShorthand(f.Value):
-		// a: b: c: 1 — only the leaf gets a row; intermediate levels are noise.
-	default:
-		r := row{kind: kField, path: sub, loc: ix.loc(f.Pos()), value: summarize(f.Value)}
-		switch f.Constraint {
-		case token.OPTION:
-			r.constraint = "optional"
-		case token.NOT:
-			r.constraint = "required"
-		}
-		ix.add(r)
-	}
-
-	ix.refs(sub, f.Value)
-	for _, s := range structsOf(f.Value) {
-		ix.decls(sub, s.Elts)
-	}
-}
-
-// refs adds a ref row for every definition referenced in n, without
-// descending into struct literals (those are indexed by their own fields).
-func (ix *indexer) refs(path []seg, n ast.Node) {
-	seen := map[string]bool{}
-	ast.Walk(n, func(n ast.Node) bool {
-		if _, ok := n.(*ast.StructLit); ok {
-			return false
-		}
-		if e, ok := n.(ast.Expr); ok {
-			if name := refName(e); name != "" {
-				if !seen[name] {
-					seen[name] = true
-					ix.add(row{kind: kRef, path: path, loc: ix.loc(n.Pos()), target: name})
-				}
-				return false
-			}
-		}
-		return true
-	}, nil)
-}
-
-// embedsOf lists the definitions a definition is built from: references
-// unified with & at the top level, and embedded references in its struct.
-func embedsOf(v ast.Expr) []string {
 	var out []string
-	var walk func(e ast.Expr)
-	walk = func(e ast.Expr) {
-		switch e := e.(type) {
-		case *ast.BinaryExpr:
-			if e.Op == token.AND {
-				walk(e.X)
-				walk(e.Y)
-				return
-			}
-		case *ast.ParenExpr:
-			walk(e.X)
-			return
-		case *ast.StructLit:
-			for _, d := range e.Elts {
-				if em, ok := d.(*ast.EmbedDecl); ok {
-					walk(em.Expr)
-				}
-			}
-			return
+	for _, e := range errors.Errors(err) {
+		msg := e.Error()
+		var locs []string
+		for _, p := range errors.Positions(e) {
+			name, _ := filepath.Rel(base, p.Filename())
+			locs = append(locs, fmt.Sprintf("%s:%d", filepath.ToSlash(name), p.Line()))
 		}
-		if s := refName(e); s != "" {
-			out = append(out, s)
+		if len(locs) > 0 {
+			msg += " (" + strings.Join(locs, ", ") + ")"
 		}
+		out = append(out, msg)
 	}
-	walk(v)
 	return out
 }
 
-// refName returns "#Def" or "pkg.#Def" if e is a reference to a definition.
-func refName(e ast.Expr) string {
-	switch e := e.(type) {
-	case *ast.Ident:
-		if isDef(e.Name) {
-			return e.Name
+// ---------------------------------------------------------------------------
+// Evaluation pass
+
+type evaluator struct {
+	ix *index
+}
+
+func (ev *evaluator) walk(v cue.Value, segs []string) {
+	it, err := v.Fields(cue.Optional(true), cue.Definitions(true), cue.Hidden(true), cue.Patterns(true))
+	if err != nil {
+		return
+	}
+	for it.Next() {
+		sel := it.Selector()
+		sub := extend(segs, selSeg(sel))
+		fv := it.Value()
+		if len(segs) == 0 && sel.LabelType().IsDefinition() {
+			ev.def(sub[0], fv)
+			continue
 		}
-	case *ast.SelectorExpr:
-		if sel, ok := e.Sel.(*ast.Ident); ok && isDef(sel.Name) {
-			if x, ok := e.X.(*ast.Ident); ok {
-				return x.Name + "." + sel.Name
+		e := ev.ix.entry(sub)
+		describe(e, fv)
+		switch sel.ConstraintType() {
+		case cue.OptionalConstraint:
+			e.optional = true
+		case cue.RequiredConstraint:
+			e.required = true
+		}
+		if fv.IncompleteKind() == cue.StructKind {
+			ev.walk(fv, sub)
+		}
+	}
+}
+
+// describe sets the kind, value and type of e from the evaluated value v.
+func describe(e *entry, v cue.Value) {
+	k := v.IncompleteKind()
+	e.kind = k.String()
+	if k == cue.StructKind {
+		return
+	}
+	val := v
+	d, hasDefault := v.Default()
+	if hasDefault {
+		val = d
+	}
+	if val.IsConcrete() {
+		if s := exprString(val.Syntax(cue.Final())); s != "" && !strings.Contains(s, "\n") && len(s) <= maxSummary {
+			e.value = s
+		}
+	}
+	if !v.IsConcrete() || hasDefault {
+		if t := oneLine(v.Syntax()); t != e.value {
+			e.typ = t
+		}
+	}
+}
+
+// def records a top-level definition with its expanded fields.
+func (ev *evaluator) def(name string, v cue.Value) {
+	d := ev.ix.def(name)
+	var walk func(v cue.Value, prefix []string)
+	walk = func(v cue.Value, prefix []string) {
+		it, err := v.Fields(cue.Optional(true), cue.Patterns(true))
+		if err != nil {
+			return
+		}
+		for it.Next() {
+			sel := it.Selector()
+			seg := selSeg(sel)
+			if sel.ConstraintType() == cue.OptionalConstraint {
+				seg += "?"
+			}
+			rel := extend(prefix, seg)
+			fv := it.Value()
+			if fv.IncompleteKind() == cue.StructKind && len(rel) < 3 {
+				walk(fv, rel)
+				continue
+			}
+			t := "{…}"
+			if fv.IncompleteKind() != cue.StructKind {
+				t = oneLine(fv.Syntax())
+			}
+			d.fields = append(d.fields, [2]string{key(rel), t})
+		}
+	}
+	walk(v, nil)
+}
+
+// selSeg writes a selector as a path segment: like Selector.String, without
+// the ? or ! of optional and required fields.
+func selSeg(sel cue.Selector) string {
+	if sel.ConstraintType() == cue.PatternConstraint {
+		return sel.String()
+	}
+	if sel.LabelType() == cue.StringLabel {
+		return cue.Str(sel.Unquoted()).String()
+	}
+	return strings.TrimRight(sel.String(), "?!")
+}
+
+func exprString(n ast.Node) string {
+	b, err := format.Node(n)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
+}
+
+// oneLine renders a value as a short one-line summary, eliding structs.
+func oneLine(n ast.Node) string {
+	switch n := n.(type) {
+	case ast.Expr:
+		return summarize(n)
+	case *ast.File:
+		// A value that needs imports comes back as a file.
+		for _, d := range n.Decls {
+			if em, ok := d.(*ast.EmbedDecl); ok {
+				return summarize(em.Expr)
+			}
+		}
+		return "{…}"
+	}
+	return "_"
+}
+
+// ---------------------------------------------------------------------------
+// Merge
+
+func (ix *index) entry(segs []string) *entry {
+	k := key(segs)
+	e, ok := ix.entries[k]
+	if !ok {
+		e = &entry{segs: segs}
+		ix.entries[k] = e
+		ix.tree.insert(segs)
+	}
+	return e
+}
+
+func (ix *index) def(name string) *def {
+	d, ok := ix.defs[name]
+	if !ok {
+		d = &def{name: name}
+		ix.defs[name] = d
+		ix.defOrder = append(ix.defOrder, name)
+	}
+	return d
+}
+
+func (ix *index) merge(sx *syntaxIndex) {
+	// List definitions in source order; evaluation order differs.
+	evalOrder := ix.defOrder
+	ix.defOrder = nil
+	for _, k := range sx.order {
+		if dc := sx.decls[k]; len(dc.segs) == 1 && isDef(k) {
+			ix.def(k)
+		}
+	}
+	for _, name := range evalOrder {
+		if !contains(ix.defOrder, name) {
+			ix.defOrder = append(ix.defOrder, name)
+		}
+	}
+
+	for _, k := range sx.order {
+		dc := sx.decls[k]
+		segs := dc.segs
+		file := func(s site) string { return s.loc[:strings.LastIndex(s.loc, ":")] }
+
+		if isDef(segs[0]) {
+			if len(segs) == 1 {
+				d := ix.def(segs[0])
+				for _, s := range dc.sites {
+					d.at = append(d.at, s.loc)
+					ix.addFile(file(s), segs[0])
+				}
+				d.embeds = dc.is
+			}
+			continue // fields of definitions are listed in defs
+		}
+		e := ix.entry(segs)
+		if e.kind == "" && dc.kind != sField {
+			e.kind = dc.kind
+		}
+		e.at = append(e.at, dc.sites...)
+		e.is = dc.is
+		e.optional = e.optional || dc.optional
+		e.required = e.required || dc.required
+		e.guard = dc.conditions
+		top := segs
+		if len(top) > 2 {
+			top = top[:2]
+		}
+		for _, s := range dc.sites {
+			ix.addFile(file(s), key(top))
+		}
+	}
+
+	// via: where a path with no declaration of its own comes from.
+	var generators []*entry
+	for _, e := range ix.entries {
+		if len(e.at) > 0 && hasWildcard(e.segs) {
+			generators = append(generators, e)
+		}
+	}
+	for k, e := range ix.entries {
+		if len(e.at) > 0 {
+			continue
+		}
+		if hasWildcard(e.segs) {
+			// A pattern that evaluation copied from a parent pattern onto
+			// one of its instances: the parent pattern already says it.
+			delete(ix.entries, k)
+			continue
+		}
+		for _, g := range generators {
+			if matches(g.segs, e.segs) {
+				e.via = key(g.segs)
+				break
+			}
+		}
+		if e.via == "" {
+			e.via = ix.viaDef(e.segs, sx)
+		}
+	}
+
+	// Reverse edges of the taxonomy.
+	for _, name := range ix.defOrder {
+		for _, em := range ix.defs[name].embeds {
+			if p, ok := ix.defs[em]; ok && !contains(p.embeddedBy, name) {
+				p.embeddedBy = append(p.embeddedBy, name)
+			}
+		}
+	}
+	for _, k := range ix.keys(0) {
+		e := ix.entries[k]
+		if hasWildcard(e.segs) {
+			continue
+		}
+		for _, name := range ix.ancestors(e.is) {
+			ix.defs[name].instances = append(ix.defs[name].instances, k)
+		}
+	}
+}
+
+// keys lists the paths in tree order, up to depth labels (0: all).
+func (ix *index) keys(depth int) []string {
+	var out []string
+	for _, k := range ix.tree.keys() {
+		if e, ok := ix.entries[k]; ok && (depth == 0 || len(e.segs) <= depth) {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
+func (ix *index) addFile(file, k string) {
+	if !contains(ix.byFile[file], k) {
+		ix.byFile[file] = append(ix.byFile[file], k)
+	}
+}
+
+// ancestors returns the definitions in names and all those they embed.
+func (ix *index) ancestors(names []string) []string {
+	var out []string
+	var add func(n string)
+	add = func(n string) {
+		if _, ok := ix.defs[n]; !ok || contains(out, n) {
+			return
+		}
+		out = append(out, n)
+		for _, em := range ix.defs[n].embeds {
+			add(em)
+		}
+	}
+	for _, n := range names {
+		add(n)
+	}
+	return out
+}
+
+// viaDef finds the definition field that declares segs: the nearest
+// ancestor declared as a definition D, with D's field at the rest of the path.
+func (ix *index) viaDef(segs []string, sx *syntaxIndex) string {
+	for i := len(segs) - 1; i > 0; i-- {
+		anc, ok := ix.entries[key(segs[:i])]
+		if !ok {
+			continue
+		}
+		for _, d := range ix.ancestors(anc.is) {
+			k := key(append([]string{d}, segs[i:]...))
+			if _, ok := sx.decls[k]; ok {
+				return k
 			}
 		}
 	}
 	return ""
 }
 
-// structsOf returns the struct literals reachable through &, |, defaults and
-// parentheses, i.e. the structs whose fields belong at the same path.
-func structsOf(e ast.Expr) []*ast.StructLit {
-	switch e := e.(type) {
-	case *ast.StructLit:
-		return []*ast.StructLit{e}
-	case *ast.BinaryExpr:
-		if e.Op == token.AND || e.Op == token.OR {
-			return append(structsOf(e.X), structsOf(e.Y)...)
-		}
-	case *ast.ParenExpr:
-		return structsOf(e.X)
-	case *ast.UnaryExpr:
-		if e.Op == token.MUL {
-			return structsOf(e.X)
-		}
-	}
-	return nil
-}
-
-// summarize renders a value on one short line, eliding struct bodies.
-func summarize(e ast.Expr) string {
-	s := strings.Join(strings.Fields(render(e)), " ")
-	if r := []rune(s); len(r) > maxSummary {
-		s = string(r[:maxSummary-1]) + "…"
-	}
-	return s
-}
-
-func render(e ast.Expr) string {
-	switch e := e.(type) {
-	case nil:
-		return ""
-	case *ast.StructLit:
-		if len(e.Elts) == 0 {
-			return "{}"
-		}
-		return "{…}"
-	case *ast.BinaryExpr:
-		return render(e.X) + " " + e.Op.String() + " " + render(e.Y)
-	case *ast.ParenExpr:
-		return "(" + render(e.X) + ")"
-	case *ast.UnaryExpr:
-		return e.Op.String() + render(e.X)
-	}
-	b, err := format.Node(e)
-	if err != nil {
-		return "?"
-	}
-	return string(b)
-}
-
-// labelString returns a printable label and whether it is a pattern
-// constraint ([string]: ...).
-func labelString(l ast.Label) (string, bool) {
-	switch l := l.(type) {
-	case *ast.Ident:
-		return l.Name, false
-	case *ast.BasicLit:
-		if s, err := literal.Unquote(l.Value); err == nil {
-			return s, false // the label itself; output quotes it if needed
-		}
-		return l.Value, false
-	case *ast.ListLit:
-		if len(l.Elts) == 1 {
-			return "[" + summarize(l.Elts[0]) + "]", true
-		}
-		return "[…]", true
-	case *ast.ParenExpr:
-		return "(" + summarize(l.X) + ")", false
-	case *ast.Interpolation:
-		return "(" + summarize(l) + ")", false
-	case *ast.Alias:
-		if e, ok := l.Expr.(ast.Label); ok {
-			return labelString(e)
-		}
-	}
-	return "?", false
-}
-
-// isShorthand reports whether v is the implicit struct of "a: b: ..." syntax.
-func isShorthand(v ast.Expr) bool {
-	s, ok := v.(*ast.StructLit)
-	return ok && !s.Lbrace.IsValid()
-}
-
-func isDef(name string) bool {
-	return strings.HasPrefix(name, "#") || strings.HasPrefix(name, "_#")
-}
-
-func extend(path []seg, s seg) []seg {
-	return append(append([]seg(nil), path...), s)
-}
-
-// ---------------------------------------------------------------------------
-// CUE output: a tree of nodes, keyed by label as written in the KB.
-
-//go:embed schema.cue
-var schema string
-
-type node struct {
-	kind   string
-	sites  []site
-	embeds []string
-	refs   []ref
-	order  []string // child labels, in first-seen order
-	kids   map[string]*node
-}
-
-type site struct{ loc, value, constraint string }
-type ref struct{ target, loc string }
-
-func (n *node) child(s seg) *node {
-	if n.kids == nil {
-		n.kids = map[string]*node{}
-	}
-	c, ok := n.kids[s.name]
-	if !ok {
-		c = &node{kind: s.kind}
-		n.kids[s.name] = c
-		n.order = append(n.order, s.name)
-	}
-	return c
-}
-
-func buildTree(rows []row) (*node, []row) {
-	root := &node{kind: "package"}
-	var imports []row
-	for _, r := range rows {
-		if r.kind == kImport {
-			imports = append(imports, r)
-			continue
-		}
-		n := root
-		for _, s := range r.path {
-			n = n.child(s)
-		}
-		switch r.kind {
-		case kRef:
-			n.refs = append(n.refs, ref{r.target, r.loc})
-		default:
-			n.sites = append(n.sites, site{r.loc, r.value, r.constraint})
-			for _, e := range r.embeds {
-				if !contains(n.embeds, e) {
-					n.embeds = append(n.embeds, e)
-				}
-			}
-		}
-	}
-	return root, imports
-}
-
-func writeCUE(w io.Writer, cuePkg, kbPkg string, files []string, rows []row) error {
-	f, err := parser.ParseFile("schema.cue", schema, parser.ParseComments)
-	if err != nil {
-		return fmt.Errorf("embedded schema: %v", err)
-	}
-	if cuePkg != "kbindex" {
-		for _, d := range f.Decls {
-			if p, ok := d.(*ast.Package); ok {
-				p.Name = ast.NewIdent(cuePkg)
-			}
-		}
-	}
-
-	tree, imports := buildTree(rows)
-
-	fileList := make([]ast.Expr, len(files))
-	for i, s := range files {
-		fileList[i] = ast.NewString(s)
-	}
-	data := []any{
-		"package", ast.NewString(kbPkg),
-		"files", ast.NewList(fileList...),
-	}
-	if len(imports) > 0 {
-		var list []ast.Expr
-		for _, r := range imports {
-			fields := []any{"path", ast.NewString(r.importPath), "loc", ast.NewString(r.loc)}
-			if r.alias != "" {
-				fields = append(fields, "alias", ast.NewString(r.alias))
-			}
-			list = append(list, ast.NewStruct(fields...))
-		}
-		data = append(data, "imports", ast.NewList(list...))
-	}
-	data = append(data, "root", nodeExpr(tree))
-
-	index := &ast.Field{
-		Label: ast.NewIdent("index"),
-		Value: ast.NewBinExpr(token.AND, ast.NewIdent("#Index"), ast.NewStruct(data...)),
-	}
-	ast.AddComment(index, &ast.CommentGroup{Doc: true, List: []*ast.Comment{
-		{Text: "// index is the data: the KB tree, validated against #Index above."},
-	}})
-	f.Decls = append(f.Decls, index)
-
-	b, err := format.Node(f, format.Simplify())
-	if err != nil {
-		return err
-	}
-	_, err = w.Write(b)
-	return err
-}
-
-func nodeExpr(n *node) ast.Expr {
-	fields := []any{"kind", ast.NewString(n.kind)}
-	if len(n.sites) > 0 {
-		var list []ast.Expr
-		for _, s := range n.sites {
-			sf := []any{"loc", ast.NewString(s.loc)}
-			if s.value != "" {
-				sf = append(sf, "value", ast.NewString(s.value))
-			}
-			if s.constraint != "" {
-				sf = append(sf, "constraint", ast.NewString(s.constraint))
-			}
-			list = append(list, ast.NewStruct(sf...))
-		}
-		fields = append(fields, "sites", ast.NewList(list...))
-	}
-	if len(n.embeds) > 0 {
-		var list []ast.Expr
-		for _, e := range n.embeds {
-			list = append(list, ast.NewString(e))
-		}
-		fields = append(fields, "embeds", ast.NewList(list...))
-	}
-	if len(n.refs) > 0 {
-		var list []ast.Expr
-		for _, r := range n.refs {
-			list = append(list, ast.NewStruct("target", ast.NewString(r.target), "loc", ast.NewString(r.loc)))
-		}
-		fields = append(fields, "refs", ast.NewList(list...))
-	}
-	if len(n.order) > 0 {
-		var kids []any
-		for _, name := range n.order {
-			kids = append(kids, &ast.Field{Label: dataLabel(name), Value: nodeExpr(n.kids[name])})
-		}
-		fields = append(fields, "fields", ast.NewStruct(kids...))
-	}
-	return ast.NewStruct(fields...)
-}
-
-// dataLabel turns a KB label into a regular (non-definition, non-hidden)
-// field label of the index, quoting it whenever a bare identifier would
-// change its meaning.
-func dataLabel(name string) ast.Label {
-	if ast.IsValidIdent(name) && !strings.HasPrefix(name, "#") &&
-		!strings.HasPrefix(name, "_") && !reserved[name] {
-		return ast.NewIdent(name)
-	}
-	return ast.NewString(name)
-}
-
-var reserved = map[string]bool{
-	"true": true, "false": true, "null": true, "for": true, "in": true,
-	"if": true, "let": true, "import": true, "package": true,
-	"div": true, "mod": true, "quo": true, "rem": true,
-}
-
-func contains(xs []string, x string) bool {
-	for _, y := range xs {
-		if y == x {
+func hasWildcard(segs []string) bool {
+	for _, s := range segs {
+		if isWildcard(s) {
 			return true
 		}
 	}
 	return false
+}
+
+func isWildcard(s string) bool { return strings.HasPrefix(s, "[") || strings.HasPrefix(s, "(") }
+
+// matches reports whether pattern path p covers path q: same length, and
+// each segment equal or a wildcard ([pattern] or (dynamic label)).
+func matches(p, q []string) bool {
+	if len(p) != len(q) {
+		return false
+	}
+	for i := range p {
+		if p[i] != q[i] && !(isWildcard(p[i]) && !isDef(q[i])) {
+			return false
+		}
+	}
+	return true
+}
+
+// trie keeps paths in first-seen order, grouped under their parents.
+type trie struct {
+	order []string
+	kids  map[string]*trie
+	set   bool
+}
+
+func (t *trie) insert(segs []string) {
+	n := t
+	for _, s := range segs {
+		if n.kids == nil {
+			n.kids = map[string]*trie{}
+		}
+		c, ok := n.kids[s]
+		if !ok {
+			c = &trie{}
+			n.kids[s] = c
+			n.order = append(n.order, s)
+		}
+		n = c
+	}
+	n.set = true
+}
+
+func (t *trie) keys() []string {
+	var out []string
+	var walk func(n *trie, path []string)
+	walk = func(n *trie, path []string) {
+		if n.set {
+			out = append(out, key(path))
+		}
+		for _, s := range n.order {
+			walk(n.kids[s], extend(path, s))
+		}
+	}
+	walk(t, nil)
+	return out
+}
+
+// ---------------------------------------------------------------------------
+// Output
+
+func (ix *index) cue(cuePkg string) string {
+	var b strings.Builder
+	b.WriteString(strings.Replace(schema, "package kbindex", "package "+cuePkg, 1))
+	b.WriteString("\n// ---------------------------------------------------------------------------\n")
+	b.WriteString("// Data\n\n")
+
+	fmt.Fprintf(&b, "pkg: %s\n", q(ix.pkg))
+	b.WriteString("files: {\n")
+	for _, f := range ix.files {
+		fmt.Fprintf(&b, "\t%s: %s\n", q(f), list(ix.byFile[f]))
+	}
+	b.WriteString("}\n")
+	if len(ix.impOrd) > 0 {
+		b.WriteString("imports: {\n")
+		for _, p := range ix.impOrd {
+			fmt.Fprintf(&b, "\t%s: %s\n", q(p), list(ix.imports[p]))
+		}
+		b.WriteString("}\n")
+	}
+	if len(ix.errors) > 0 {
+		b.WriteString("errors: [\n")
+		for _, e := range ix.errors {
+			fmt.Fprintf(&b, "\t%s,\n", q(e))
+		}
+		b.WriteString("]\n")
+	}
+
+	b.WriteString("defs: {\n")
+	for _, name := range ix.defOrder {
+		d := ix.defs[name]
+		var parts []string
+		if len(d.at) > 0 {
+			parts = append(parts, "at: "+list(d.at))
+		}
+		if len(d.embeds) > 0 {
+			parts = append(parts, "embeds: "+list(d.embeds))
+		}
+		if len(d.embeddedBy) > 0 {
+			parts = append(parts, "embeddedBy: "+list(d.embeddedBy))
+		}
+		if len(d.fields) > 0 {
+			var fs []string
+			for _, f := range d.fields {
+				fs = append(fs, q(f[0])+": "+q(f[1]))
+			}
+			parts = append(parts, "fields: {"+strings.Join(fs, ", ")+"}")
+		}
+		if len(d.instances) > 0 {
+			parts = append(parts, "instances: "+list(d.instances))
+		}
+		fmt.Fprintf(&b, "\t%s: {%s}\n", q(name), strings.Join(parts, ", "))
+	}
+	b.WriteString("}\n")
+
+	b.WriteString("paths: {\n")
+	for _, k := range ix.keys(ix.maxDepth) {
+		e := ix.entries[k]
+		var parts []string
+		if e.kind != "" {
+			parts = append(parts, "kind: "+q(e.kind))
+		}
+		if e.value != "" {
+			parts = append(parts, "value: "+e.value)
+		}
+		if e.typ != "" {
+			parts = append(parts, "type: "+q(e.typ))
+		}
+		if len(e.is) > 0 {
+			parts = append(parts, "is: "+list(e.is))
+		}
+		if e.via != "" {
+			parts = append(parts, "via: "+q(e.via))
+		}
+		if e.optional {
+			parts = append(parts, "optional: true")
+		}
+		if e.required {
+			parts = append(parts, "required: true")
+		}
+		if len(e.guard) > 0 {
+			parts = append(parts, "guard: "+list(e.guard))
+		}
+		if len(e.at) > 0 {
+			var locs []string
+			var exprs []string
+			for _, s := range e.at {
+				if i := indexOf(locs, s.loc); i >= 0 {
+					exprs[i] += " & " + s.expr
+					continue
+				}
+				locs = append(locs, s.loc)
+				exprs = append(exprs, s.expr)
+			}
+			var as []string
+			for i := range locs {
+				as = append(as, q(locs[i])+": "+q(exprs[i]))
+			}
+			parts = append(parts, "at: {"+strings.Join(as, ", ")+"}")
+		}
+		fmt.Fprintf(&b, "\t%s: {%s}\n", q(k), strings.Join(parts, ", "))
+	}
+	b.WriteString("}\n")
+	return b.String()
+}
+
+func q(s string) string { return literal.String.Quote(s) }
+
+func list(xs []string) string {
+	qs := make([]string, len(xs))
+	for i, x := range xs {
+		qs[i] = q(x)
+	}
+	return "[" + strings.Join(qs, ", ") + "]"
+}
+
+func indexOf(xs []string, x string) int {
+	for i, y := range xs {
+		if y == x {
+			return i
+		}
+	}
+	return -1
 }

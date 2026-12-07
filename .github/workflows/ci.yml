@@ -45,7 +45,8 @@ jobs:
           CUE_VERSION=$(go list -m -f '{{.Version}}' cuelang.org/go)
           go run "cuelang.org/go/cmd/cue@$CUE_VERSION" vet -c "$RUNNER_TEMP/kbindex.cue"
 
-      - name: Query works on the KB and on its index
+      - name: Query works on the KB and on its index, and the guide prints
         run: |
           "$RUNNER_TEMP/cueticule" query testdata/kb 'services: pay: db: replicas: _'
-          "$RUNNER_TEMP/cueticule" query "$RUNNER_TEMP/kbindex.cue" 'index: root: fields: "#ReplicatedDB": embeds: _'
+          "$RUNNER_TEMP/cueticule" query "$RUNNER_TEMP/kbindex.cue" 'defs: "#ReplicatedDB": embeds: _'
+          "$RUNNER_TEMP/cueticule" guide | grep "^name: cueticule" > /dev/null
