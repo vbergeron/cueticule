@@ -113,7 +113,7 @@ func TestIndexBrokenKB(t *testing.T) {
 func TestIndexSkipsGenerated(t *testing.T) {
 	dir := writeKB(t, map[string]string{"a.cue": "package kb\nx: 1\n"})
 	first := indexText(t, dir)
-	if err := os.WriteFile(filepath.Join(dir, "index.cue"), []byte(first), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "kbindex.cue"), []byte(first), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if second := indexText(t, dir); second != first {
@@ -123,7 +123,7 @@ func TestIndexSkipsGenerated(t *testing.T) {
 
 // The index is itself a CUE package: query works on it.
 func TestQueryIndex(t *testing.T) {
-	file := filepath.Join(writeKB(t, map[string]string{"index.cue": indexText(t, kbDir)}), "index.cue")
+	file := filepath.Join(writeKB(t, map[string]string{"kbindex.cue": indexText(t, kbDir)}), "kbindex.cue")
 	for term, want := range map[string]string{
 		`defs: "#ReplicatedDB": embeds: _`:               `["#Database", "#Stateless"]`,
 		`defs: "#Workload": instances: _`:                `["services.pay.db", "services.pay.web"]`,

@@ -8,12 +8,12 @@
 //
 // Every entry is on one line, so grep works too:
 //
-//	grep '"services\.pay\.' index.cue
+//	grep '"services\.pay\.' kbindex.cue
 //
 // This file is also CUE: the definitions below are its schema, the data
 // follows them, "cue vet -c" checks it, and "cueticule query" queries it:
 //
-//	cueticule query index.cue 'defs: "#Workload": instances: _'
+//	cueticule query kbindex.cue 'defs: "#Workload": instances: _'
 package kbindex
 
 // Loc is a source position in the KB: "file:line", or "file:start-end".

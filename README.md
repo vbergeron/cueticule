@@ -34,10 +34,10 @@ cueticule guide > .claude/skills/cueticule/SKILL.md
 ## index
 
 ```sh
-cueticule index [-pkg name] [-cuepkg kbindex] [-depth n] [-o index.cue] <dir|file>
+cueticule index [-pkg name] [-cuepkg kbindex] [-depth n] [-o kbindex.cue] <dir|file>
 ```
 
-The output starts with its own schema, so `cue vet -c index.cue` checks
+The output starts with its own schema, so `cue vet -c kbindex.cue` checks
 it. The data follows, with one entry per line. On `testdata/kb`:
 
 ```cue
@@ -110,10 +110,10 @@ services.pay.db.replicas: conflicting values 1 and 3:
 Querying the index searches the structure of the KB. Pass the index file:
 
 ```console
-$ cueticule query index.cue 'defs: "#Stateless": instances: _'
+$ cueticule query kbindex.cue 'defs: "#Stateless": instances: _'
 defs: "#Stateless": instances: ["services.pay.db", "services.pay.web"]
 
-$ cueticule query index.cue 'paths: [=~"\\.replicas$"]: value: _'
+$ cueticule query kbindex.cue 'paths: [=~"\\.replicas$"]: value: _'
 paths: {
 	"services.pay.db.replicas": value: 3
 	"services.pay.web.replicas": value: 2
