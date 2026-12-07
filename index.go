@@ -1,6 +1,6 @@
-// The index subcommand writes a map of the KB for an agent, as CUE.
+// The index subcommand writes an index of the KB for an agent, as CUE.
 //
-// The map has one line per path, so it can be read top to bottom, grepped,
+// The index has one line per path, so it can be read top to bottom, grepped,
 // and queried with "cueticule query". It merges two passes:
 //
 //   - syntax (the second part of this file): where each path is declared,

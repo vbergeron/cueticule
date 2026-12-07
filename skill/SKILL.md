@@ -29,7 +29,7 @@ the final values and checks values against the KB.
 1. Make the index:
 
    ```sh
-   cueticule index -o /tmp/kbindex.cue ./kb
+   cueticule index -o /tmp/index.cue ./kb
    ```
 
 2. If the folder has more than one package, add `-pkg <name>`.
@@ -84,9 +84,9 @@ them more than the text of one `.cue` file.
 1. Grep the index. Examples:
 
    ```sh
-   grep '"services\.pay\.' /tmp/kbindex.cue    # all the paths in services.pay
-   grep '"#Database"' /tmp/kbindex.cue          # a type, and the paths that use it
-   grep 'svc/pay.cue:' /tmp/kbindex.cue         # all the declarations in one file
+   grep '"services\.pay\.' /tmp/index.cue    # all the paths in services.pay
+   grep '"#Database"' /tmp/index.cue          # a type, and the paths that use it
+   grep 'svc/pay.cue:' /tmp/index.cue         # all the declarations in one file
    ```
 
 2. Find the `file:line` in the `at` field of the result.
@@ -149,9 +149,9 @@ The index is also a CUE file. Query it to find paths and types.
 2. Use a pattern to select paths. Examples:
 
    ```sh
-   cueticule query /tmp/kbindex.cue 'defs: "#Workload": instances: _'
-   cueticule query /tmp/kbindex.cue 'paths: [=~"\\.replicas$"]: value: _'
-   cueticule query /tmp/kbindex.cue 'paths: [=~"^services\\."]: is: _'
+   cueticule query /tmp/index.cue 'defs: "#Workload": instances: _'
+   cueticule query /tmp/index.cue 'paths: [=~"\\.replicas$"]: value: _'
+   cueticule query /tmp/index.cue 'paths: [=~"^services\\."]: is: _'
    ```
 
 NOTE: With a pattern, the result shows only the paths that have the field

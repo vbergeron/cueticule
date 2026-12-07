@@ -9,12 +9,12 @@ comprehensions. An agent that only reads files and greps sees the text, not
 the result: it misses where a value comes from and what type it has.
 cueticule gives it two tools:
 
-- `index` writes a **map** of the KB: its types and every path, one per
+- `index` writes an **index** of the KB: its types and every path, one per
   line, with the evaluated value and every `file:line` that declares it.
 - `query` **asks** the KB: it unifies a CUE term with the whole KB and prints
   the answer, or the conflict with the locations involved.
 
-The map is CUE too, so `query` works on it as well. `guide` prints the
+The index is CUE too, so `query` works on it as well. `guide` prints the
 instructions for agents, which are also a ready-made agent skill.
 
 ## Install
@@ -34,10 +34,10 @@ cueticule guide > .claude/skills/cueticule/SKILL.md
 ## index
 
 ```sh
-cueticule index [-pkg name] [-cuepkg kbindex] [-depth n] [-o kbindex.cue] <dir|file>
+cueticule index [-pkg name] [-cuepkg kbindex] [-depth n] [-o index.cue] <dir|file>
 ```
 
-The output starts with its own schema, so `cue vet -c kbindex.cue` checks
+The output starts with its own schema, so `cue vet -c index.cue` checks
 it. The data follows, with one entry per line. On `testdata/kb`:
 
 ```cue
@@ -73,7 +73,7 @@ paths: {
   comprehension or definition field that produces it.
 
 Locations come from syntax, and types and values from evaluation. If the KB
-does not evaluate, the map lists the `errors` and the declarations, without
+does not evaluate, the index lists the `errors` and the declarations, without
 types. An index written inside the KB folder is skipped by later runs.
 
 ## query
@@ -107,13 +107,13 @@ services.pay.db.replicas: conflicting values 1 and 3:
     testdata/kb/svc/pay.cue:4:12
 ```
 
-Querying the map searches the structure of the KB. Pass the map file:
+Querying the index searches the structure of the KB. Pass the index file:
 
 ```console
-$ cueticule query kbindex.cue 'defs: "#Stateless": instances: _'
+$ cueticule query index.cue 'defs: "#Stateless": instances: _'
 defs: "#Stateless": instances: ["services.pay.db", "services.pay.web"]
 
-$ cueticule query kbindex.cue 'paths: [=~"\\.replicas$"]: value: _'
+$ cueticule query index.cue 'paths: [=~"\\.replicas$"]: value: _'
 paths: {
 	"services.pay.db.replicas": value: 3
 	"services.pay.web.replicas": value: 2
@@ -127,5 +127,5 @@ paths: {
   library work, but imports of other modules do not resolve yet.
 - Definitions are closed, so a term like `x: #Stateless` fails on a value that
   is a more specific `#Stateless` with extra fields. Unification answers "is it
-  exactly compatible?" and not "is it a subtype?". The map's `instances`
+  exactly compatible?" and not "is it a subtype?". The index's `instances`
   answers the second question for declared types.

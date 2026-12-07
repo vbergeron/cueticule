@@ -7,11 +7,11 @@
 //	cueticule query [-pkg name] [-f termfile] <dir|file> [term]
 //	cueticule guide
 //
-// index writes a map of the KB: its definitions (the types and their
+// index writes an index of the KB: its definitions (the types and their
 // taxonomy) and every path with its kind, value and declaration sites, one
-// per line. The map is CUE with its own schema.
+// per line. The index is CUE with its own schema.
 // query unifies a CUE term with the whole KB and prints the result,
-// projected onto the shape of the term. It works on the map as well.
+// projected onto the shape of the term. It works on the index as well.
 // guide prints the instructions for agents (skill/SKILL.md).
 package main
 
@@ -27,8 +27,8 @@ usage:
   cueticule query [-pkg name] [-f termfile] <dir|file> [term]
   cueticule guide
 
-index  writes a one-line-per-path map of the KB, in CUE
-query  unifies a CUE term with the KB (or with its map) and prints the answer
+index  writes a one-line-per-path index of the KB, in CUE
+query  unifies a CUE term with the KB (or with its index) and prints the answer
 guide  prints the instructions for agents (an agent skill)
 
 Run "cueticule <command> -h" for the options of a command.
