@@ -68,8 +68,8 @@ services: pay: {
 
 $ cueticule query testdata/kb 'services: pay: db: replicas: 1'
 services.pay.db.replicas: conflicting values 1 and 3:
-    testdata/kb/svc/pay.cue:4:12
     query:1:30
+    testdata/kb/svc/pay.cue:4:12
 ```
 
 The index is a CUE package too, so `query` works on it as well:
