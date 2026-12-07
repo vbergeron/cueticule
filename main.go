@@ -16,13 +16,9 @@
 package main
 
 import (
-	_ "embed"
 	"fmt"
 	"os"
 )
-
-//go:embed skill/SKILL.md
-var guide string
 
 const usage = `cueticule — make an agent aware of how a CUE knowledge base is organized and typed
 
@@ -49,16 +45,11 @@ func main() {
 	case "query":
 		os.Exit(runQuery(os.Args[2:]))
 	case "guide":
-		fmt.Print(guide)
+		os.Exit(runGuide(os.Args[2:]))
 	case "-h", "-help", "--help", "help":
 		fmt.Print(usage)
 	default:
 		fmt.Fprintf(os.Stderr, "cueticule: unknown command %q\n\n%s", os.Args[1], usage)
 		os.Exit(2)
 	}
-}
-
-func fail(err error) int {
-	fmt.Fprintln(os.Stderr, "cueticule:", err)
-	return 1
 }

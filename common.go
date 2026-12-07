@@ -1,3 +1,4 @@
+// Code shared by the commands: loading the KB and small helpers.
 package main
 
 import (
@@ -136,4 +137,41 @@ func (kf *kbFiles) eval(ctx *cue.Context) (cue.Value, error) {
 		return v, err
 	}
 	return v, v.Validate()
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+
+func fail(err error) int {
+	fmt.Fprintln(os.Stderr, "cueticule:", err)
+	return 1
+}
+
+func isDef(name string) bool {
+	return strings.HasPrefix(name, "#") || strings.HasPrefix(name, "_#")
+}
+
+func extend(path []string, s string) []string {
+	return append(append([]string(nil), path...), s)
+}
+
+func contains(xs []string, x string) bool {
+	for _, y := range xs {
+		if y == x {
+			return true
+		}
+	}
+	return false
+}
+
+// key joins path segments into an index key: a.b."c-d".
+func key(segs []string) string { return strings.Join(segs, ".") }
+
+func indexOf(xs []string, x string) int {
+	for i, y := range xs {
+		if y == x {
+			return i
+		}
+	}
+	return -1
 }
