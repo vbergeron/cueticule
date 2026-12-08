@@ -631,7 +631,7 @@ func TestQueryMerge(t *testing.T) {
 func TestQueryParseError(t *testing.T) {
 	dir := writeKB(t, map[string]string{"a.cue": "package kb\nx: 1 +\n"})
 	_, code, msg := query(dir, kbOpts{}, "", `x: _`)
-	if code != 1 || !strings.Contains(msg, "does not parse") {
+	if code != 1 || !strings.Contains(msg, "does not parse") || !strings.Contains(msg, "(a.cue:2)") {
 		t.Errorf("exit %d, stderr %q", code, msg)
 	}
 }
@@ -669,5 +669,208 @@ func TestDefaultKBPath(t *testing.T) {
 		if got := c.run(); got != c.code {
 			t.Errorf("%s: exit code %d, want %d", c.name, got, c.code)
 		}
+	}
+}
+
+// loadKB names what is wrong with a KB it cannot load.
+func TestLoadKBErrors(t *testing.T) {
+	cases := []struct {
+		name string
+		root string
+		o    kbOpts
+		want string
+	}{
+		{"missing", filepath.Join(t.TempDir(), "missing"), kbOpts{}, "no such file"},
+		{"empty", t.TempDir(), kbOpts{}, "no .cue files in"},
+		{"two packages", writeKB(t, map[string]string{"a.cue": "package a\n", "b.cue": "package b\n"}), kbOpts{}, `found packages "a", "b"; choose one with -pkg`},
+		{"unknown package", kbDir, kbOpts{pkg: "nope"}, `no files for package "nope"`},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			_, err := loadKB(c.root, c.o)
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Errorf("error %v, want %q", err, c.want)
+			}
+		})
+	}
+	// -pkg picks one of two packages.
+	dir := writeKB(t, map[string]string{"a.cue": "package a\nx: 1\n", "b.cue": "package b\ny: 2\n"})
+	if out, code, msg := query(dir, kbOpts{pkg: "b"}, "", "y: _"); code != 0 || out != "y: 2\n" {
+		t.Errorf("-pkg b: exit %d, out %q: %s", code, out, msg)
+	}
+}
+
+// A syntax error is reported with its file and line, relative to the KB.
+func TestParseErrorLocation(t *testing.T) {
+	dir := writeKB(t, map[string]string{"a.cue": "package kb\nx: 1\n", "sub/b.cue": "package kb\n\ny: 1 +\n"})
+	ix := buildIndex(mustLoad(t, dir), 0)
+	containsAll(t, strings.Join(ix.errors, "\n"), "expected operand, found 'EOF' (sub/b.cue:3)")
+}
+
+func mustLoad(t *testing.T, dir string) *kbFiles {
+	t.Helper()
+	kf, err := loadKB(dir, kbOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return kf
+}
+
+// A term that matches no field says so, without failing a query.
+func TestQueryNoMatch(t *testing.T) {
+	dir := writeKB(t, map[string]string{"a.cue": "package kb\nt: [string]: int\n"})
+	if out, code, msg := query(dir, kbOpts{}, "", "t: [string]: _"); code != 0 || out != "" || msg != "cueticule: no field of the KB matches the term\n" {
+		t.Errorf("query: exit %d, out %q, msg %q", code, out, msg)
+	}
+	if out, code, msg := selectQuery(dir, kbOpts{}, "", "t: [string]: _"); code != 1 || out != "" || msg != "cueticule: no part of the KB matches the term\n" {
+		t.Errorf("select: exit %d, out %q, msg %q", code, out, msg)
+	}
+}
+
+// -in all queries every instance; an instance that matches nothing is
+// silent when another one matches.
+func TestQueryAllInstances(t *testing.T) {
+	dir := writeKB(t, map[string]string{
+		"base.cue": "package kb\nsvc: {}\n",
+		"a/a.cue":  "package kb\nsvc: x: 1\n",
+		"b/b.cue":  "package kb\nsvc: y: 2\n",
+	})
+	out, code, msg := query(dir, kbOpts{}, "all", "svc: [string]: _")
+	want := "// instance: a\nsvc: x: 1\n\n// instance: b\nsvc: y: 2\n"
+	if code != 0 || out != want || msg != "" {
+		t.Errorf("exit %d, msg %q, out:\n%s\nwant:\n%s", code, msg, out, want)
+	}
+	// Without -in, the instances that have the path of the term answer.
+	out, _, _ = query(dir, kbOpts{}, "", "svc: x: _")
+	if out != "svc: x: 1\n" {
+		t.Errorf("without -in: %q", out)
+	}
+}
+
+// The syntax and evaluation passes handle every kind of label and value.
+func TestIndexLabelsAndValues(t *testing.T) {
+	dir := writeKB(t, map[string]string{"a.cue": `package kb
+import "strings"
+#R: {id!: int, opt?: string}
+#Q: {q: 1}
+r: #R
+s: [N=string]: {id!: int}
+s: a: id: 1
+u: ((#R | #Q)) & {id: 1}
+p: {X=foo: 1, bar: X}
+h: {_hidden: 1, "a-b": 2}
+up: strings.ToUpper("x")
+e: {}
+long: "` + strings.Repeat("y", 120) + `"
+`})
+	got := indexText(t, dir)
+	containsAll(t, got,
+		`"#R": {files: ["a.cue"], fields: {"id": "int", "opt?": "string"}, usedAt: {"r": 1, "u": 1}}`,
+		`"r.id": {kind: "int", type: "int", required: true}`,
+		`"r.opt": {kind: "string", type: "string", optional: true}`,
+		`"s.[string].id": {kind: "int", value: 1, required: true}`,
+		// a parenthesized disjunction of definitions
+		`"u": {kind: "struct", is: ["#R"], oneOf: ["#R", "#Q"], files: ["a.cue"]}`,
+		// an aliased label is indexed under its name
+		`"p.foo": {kind: "int", value: 1}`,
+		`"p.bar": {kind: "int", value: 1}`,
+		`"h._hidden": {kind: "int", value: 1}`,
+		`"h.\"a-b\"": {kind: "int", value: 2}`,
+		`"up": {kind: "string", value: "X"}`,
+		`"e": {kind: "struct", files: ["a.cue"]}`,
+		`"long": {kind: "string"}`,
+		`"strings": ["a.cue"]`,
+	)
+	// The same declarations when the KB does not evaluate: syntax only.
+	dir = writeKB(t, map[string]string{"a.cue": `package kb
+#R: {id!: int}
+s: [N=string]: {id!: int, name: N}
+u: (#R | #Q) & {id: 1}
+p: {X=foo: 1, (p.foo + "x"): 2}
+e: {}
+conflict: 1
+conflict: 2
+`})
+	got = indexText(t, dir)
+	containsAll(t, got,
+		`errors: [`,
+		`"s.[string]": {count: 0, pattern: {match: "string", alias: "N"}, files: ["a.cue"]}`,
+		`"s.[string].id": {count: 0, required: true}`,
+		`"s.[string].name": {count: 0, label: {alias: "N", pattern: "s.[string]"}}`,
+		`"u": {oneOf: ["#R", "#Q"], files: ["a.cue"]}`,
+		`"p.foo": {}`,
+		`"p.(p.foo + \"x\")": {count: 0}`,
+	)
+}
+
+// select reads quoted labels. A pattern with an alias is a leaf, not a
+// filter: its value may use the alias, so the struct as a whole must match.
+func TestSelectQueryLabels(t *testing.T) {
+	dir := writeKB(t, map[string]string{"a.cue": "package kb\n\"a-b\": {x: 1, y: \"s\"}\n"})
+	cases := []struct {
+		term string
+		code int
+		out  string
+	}{
+		{`"a-b": x: _`, 0, "\"a-b\": x: 1\n"},
+		{`"a-b": [string]: int`, 0, "\"a-b\": x: 1\n"},
+		{`"a-b": [N=string]: _`, 0, "\"a-b\": {\n\tx: 1\n\ty: \"s\"\n}\n"},
+		{`"a-b": [N=string]: int`, 1, ""},
+	}
+	for _, c := range cases {
+		out, code, msg := selectQuery(dir, kbOpts{}, "", c.term)
+		if code != c.code || out != c.out {
+			t.Errorf("%s: exit %d, out %q, msg %q", c.term, code, out, msg)
+		}
+	}
+}
+
+// A value that needs an import prints as itself, in query and select, and
+// a struct that needs one keeps its fields.
+func TestQueryImportedValue(t *testing.T) {
+	dir := writeKB(t, map[string]string{"a.cue": `package kb
+import "strings"
+x: strings.MinRunes(3)
+y: {a: strings.MinRunes(1), b: 2}
+`})
+	for _, run := range []func(string, kbOpts, string, string) (string, int, string){query, selectQuery} {
+		out, code, msg := run(dir, kbOpts{}, "", "x: _")
+		if code != 0 || out != "x: strings.MinRunes(3)\n" {
+			t.Errorf("x: exit %d, out %q, msg %q", code, out, msg)
+		}
+		out, _, _ = run(dir, kbOpts{}, "", "y: _")
+		containsAll(t, out, "a: strings.MinRunes(1)", "b: 2")
+	}
+}
+
+// The index names nested definitions, and cuts long values short.
+func TestIndexNestedDefAndLongLabel(t *testing.T) {
+	dir := writeKB(t, map[string]string{"a.cue": `package kb
+#A: #B: {b: 1}
+y: #A.#B
+s: [N=string]: {name: "\(N)-` + strings.Repeat("a", 100) + `"}
+s: k: {}
+`})
+	containsAll(t, indexText(t, dir),
+		`"y": {kind: "struct", is: ["#A.#B"], files: ["a.cue"]}`,
+		`expr: "\"\\(N)-`+strings.Repeat("a", 73)+`…"}}`,
+	)
+}
+
+// A KB inside a module gets the files of its package from the folders
+// above it, but not hidden files, generated indexes or other packages.
+func TestModuleAncestorFiles(t *testing.T) {
+	dir := writeKB(t, map[string]string{
+		"cue.mod/module.cue": "module: \"example.com/m@v0\"\nlanguage: version: \"v0.15.0\"\n",
+		"base.cue":           "package kb\nbase: 1\n",
+		"_skip.cue":          "package kb\nbase: 2\n",
+		".hidden.cue":        "package kb\nbase: 3\n",
+		"kbindex.cue":        generatedHeader + "\npackage kb\nbase: 4\n",
+		"other.cue":          "package other\nbase: 5\n",
+		"sub/sub.cue":        "package kb\nsub: base + 1\n",
+	})
+	out, code, msg := query(filepath.Join(dir, "sub"), kbOpts{}, "", "{base: _, sub: _}")
+	if code != 0 || out != "base: 1\nsub:  2\n" {
+		t.Errorf("exit %d, out %q, msg %q", code, out, msg)
 	}
 }

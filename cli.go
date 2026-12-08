@@ -44,23 +44,27 @@ The KB (dir|file) is the current folder by default.
 Run "cueticule <command> -h" for the options of a command.
 `
 
-func main() {
-	if len(os.Args) < 2 {
+func main() { os.Exit(run(os.Args[1:])) }
+
+// run dispatches the arguments to a subcommand and returns the exit code.
+func run(args []string) int {
+	if len(args) == 0 {
 		fmt.Fprint(os.Stderr, usage)
-		os.Exit(2)
+		return 2
 	}
-	switch os.Args[1] {
+	switch args[0] {
 	case "index":
-		os.Exit(runIndex(os.Args[2:]))
+		return runIndex(args[1:])
 	case "query":
-		os.Exit(runQuery(os.Args[2:]))
+		return runQuery(args[1:])
 	case "guide":
-		os.Exit(runGuide(os.Args[2:]))
+		return runGuide(args[1:])
 	case "-h", "-help", "--help", "help":
 		fmt.Print(usage)
+		return 0
 	default:
-		fmt.Fprintf(os.Stderr, "cueticule: unknown command %q\n\n%s", os.Args[1], usage)
-		os.Exit(2)
+		fmt.Fprintf(os.Stderr, "cueticule: unknown command %q\n\n%s", args[0], usage)
+		return 2
 	}
 }
 

@@ -15,6 +15,7 @@ import (
 	"cuelang.org/go/cue"
 	"cuelang.org/go/cue/ast"
 	"cuelang.org/go/cue/build"
+	"cuelang.org/go/cue/errors"
 	"cuelang.org/go/cue/load"
 	"cuelang.org/go/cue/parser"
 )
@@ -101,9 +102,7 @@ func loadKB(root string, o kbOpts) (*kbFiles, error) {
 			byPkg[f.PackageName()] = kf
 		}
 		kf.files = append(kf.files, parsed{filepath.ToSlash(rel), f})
-		if err != nil {
-			kf.parseErrs = append(kf.parseErrs, err.Error())
-		}
+		kf.parseErrs = append(kf.parseErrs, parseErrorLines(rel, err)...)
 	}
 	if pkg == "" && len(byPkg) > 1 {
 		// In a module, imported packages often live in subdirectories:
@@ -188,10 +187,8 @@ func (kf *kbFiles) ancestors() error {
 			if f == nil || f.PackageName() != kf.pkg {
 				continue
 			}
-			if err != nil {
-				kf.parseErrs = append(kf.parseErrs, err.Error())
-			}
 			rel, _ := filepath.Rel(kf.base, path)
+			kf.parseErrs = append(kf.parseErrs, parseErrorLines(rel, err)...)
 			add = append(add, parsed{filepath.ToSlash(rel), f})
 		}
 		if d == mod {
@@ -352,6 +349,20 @@ func indexOfTag(tags []string, name string) int {
 	return -1
 }
 
+// parseErrorLines formats the syntax errors of the file rel, relative to the
+// KB root, as errorLines does: one line per error, with its location.
+func parseErrorLines(rel string, err error) []string {
+	var out []string
+	for _, e := range errors.Errors(err) {
+		msg := e.Error()
+		if p := e.Position(); p.IsValid() {
+			msg += fmt.Sprintf(" (%s:%d)", filepath.ToSlash(rel), p.Line())
+		}
+		out = append(out, msg)
+	}
+	return out
+}
+
 // relative rewrites the absolute file names in msg, as CUE's loader gives
 // them, relative to the working directory.
 func (kf *kbFiles) relative(msg string) string {
@@ -452,12 +463,3 @@ func contains(xs []string, x string) bool {
 
 // key joins path segments into an index key: a.b."c-d".
 func key(segs []string) string { return strings.Join(segs, ".") }
-
-func indexOf(xs []string, x string) int {
-	for i, y := range xs {
-		if y == x {
-			return i
-		}
-	}
-	return -1
-}

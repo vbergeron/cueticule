@@ -639,6 +639,13 @@ func toExpr(n ast.Node) ast.Expr {
 				s.Elts = append(s.Elts, d)
 			}
 		}
+		// A value that is not a struct, such as strings.MinRunes(3), is
+		// the one expression embedded in the file.
+		if len(s.Elts) == 1 {
+			if e, ok := s.Elts[0].(*ast.EmbedDecl); ok {
+				return e.Expr
+			}
+		}
 		return s
 	}
 	return ast.NewIdent("_")
