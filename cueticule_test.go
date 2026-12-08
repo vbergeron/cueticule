@@ -91,7 +91,7 @@ func TestIndexShapes(t *testing.T) {
 	containsAll(t, got,
 		// a type given through a pattern applies to each of its fields
 		`"apps.[string]": {kind: "struct", count: 2, keys: ["web", "api"], is: ["#App"], pattern: {match: "string", alias: "N"}, files: ["shapes.cue"]}`,
-		`usedAt: {"apps.[string]": 2, "workers.[string]": 1}`,
+		`usedAt: {"apps.[string]": 2, "workers.[string]": 1, "jobs.[string]": 1}`,
 		// each field goes to the pattern that its name matches
 		`"x.[=~\"^a\"]": {kind: "struct", keys: ["alpha"]`,
 		`"x.[=~\"^b\"]": {kind: "struct", keys: ["beta"]`,
@@ -103,8 +103,17 @@ func TestIndexShapes(t *testing.T) {
 		// a disjunction of definitions: each path is the type its value fits
 		`"task": {kind: "struct", is: ["#Job"], oneOf: ["#App", "#Job"], files: ["shapes.cue"]}`,
 		`"workers.[string]": {kind: "struct", count: 3, keys: ["front", "backup", "report"], is: {"#Job": 2, "#App": 1}, oneOf: ["#App", "#Job"], pattern: {match: "string", alias: "N"}, files: ["shapes.cue"]}`,
-		`"#Job": {files: ["shapes.cue"], fields: {"name": "string", "schedule": "string"}, usedAt: {"task": 1, "workers.[string]": 2}}`,
+		`"#Job": {files: ["shapes.cue"], fields: {"name": "string", "schedule": "string"}, usedAt: {"task": 1, "workers.[string]": 2, "jobs.[string]": 1}}`,
 		`"config.cache.ttlSeconds": {kind: "int", value: 60`,
+	)
+}
+
+// A definition that is a disjunction: its paths are typed with the branch
+// that their value fits.
+func TestIndexDefinitionDisjunction(t *testing.T) {
+	containsAll(t, indexText(t, "testdata/shapes"),
+		`"#Any": {files: ["shapes.cue"], oneOf: ["#App", "#Job"], usedAt: {"jobs.[string]": 2}}`,
+		`"jobs.[string]": {kind: "struct", count: 2, keys: ["nightly", "site"], is: {"#Any": 2, "#Job": 1, "#App": 1}`,
 	)
 }
 

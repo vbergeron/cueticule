@@ -50,6 +50,7 @@ the KB. Each definition has these fields:
 | `files` | The files that declare the definition. |
 | `embeds` | The definitions that this definition is made from (its parents). |
 | `embeddedBy` | The definitions that are made from this definition (its children). |
+| `oneOf` | If the definition is a disjunction, for example `#App \| #Job`, the definitions in it. |
 | `fields` | The fields of the definition, with the values that each field accepts. |
 | `usedAt` | The entries of `paths` that have this type or a child type, with the number of paths. |
 
