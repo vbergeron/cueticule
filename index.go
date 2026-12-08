@@ -53,10 +53,11 @@ func runIndex(args []string) int {
 	out := fs.String("o", "", "output file (default: stdout)")
 	cuePkg := fs.String("cuepkg", "kbindex", "package name of the generated CUE file")
 	depth := fs.Int("depth", 0, "only list paths up to this many labels (0: no limit)")
+	merge := fs.Bool("merge", false, mergeUsage)
 	var tags tagFlags
 	fs.Var(&tags, "t", tagUsage)
 	fs.Usage = func() {
-		fmt.Fprintf(os.Stderr, "usage: cueticule index [-pkg name] [-t tag]... [-cuepkg name] [-depth n] [-o file] <dir|file>\n")
+		fmt.Fprintf(os.Stderr, "usage: cueticule index [-pkg name] [-t tag]... [-merge] [-cuepkg name] [-depth n] [-o file] <dir|file>\n")
 		fs.PrintDefaults()
 	}
 	fs.Parse(args)
@@ -65,7 +66,7 @@ func runIndex(args []string) int {
 		return 2
 	}
 
-	kf, err := loadKB(fs.Arg(0), *pkg, tags)
+	kf, err := loadKB(fs.Arg(0), kbOpts{pkg: *pkg, tags: tags, merge: *merge})
 	if err != nil {
 		return fail(err)
 	}
@@ -111,6 +112,11 @@ type node struct {
 	is       []string
 	oneOf    []string  // definitions of a disjunction it is declared as
 	val      cue.Value // evaluated value, when the KB evaluates
+	top      cue.Value // the instance that val comes from
+	in       []string  // instances that have the path
+	more     []string  // values of other instances, when they differ
+	kinds    []string  // kinds of other instances, when they differ
+	mixedTyp bool      // instances give different types
 	files    []string
 	optional bool
 	required bool
@@ -161,14 +167,17 @@ type def struct {
 	embeddedBy []string
 	oneOf      []string    // the definitions of its disjunction: #A | #B
 	fields     [][2]string // relative path, type
+	in         []string    // instances that have it
 }
 
 type index struct {
-	pkg      string
-	imports  map[string][]string // import path → files
-	excluded []string            // files that build attributes exclude
-	impOrd   []string
-	errors   []string
+	pkg       string
+	instances []*instance
+	merged    bool
+	imports   map[string][]string // import path → files
+	excluded  []string            // files that build attributes exclude
+	impOrd    []string
+	errors    []string
 
 	defs     map[string]*def
 	defOrder []string
@@ -179,14 +188,17 @@ type index struct {
 
 func buildIndex(kf *kbFiles, maxDepth int) *index {
 	ix := &index{
-		pkg:      kf.pkg,
-		excluded: kf.excluded,
-		imports:  map[string][]string{},
-		defs:     map[string]*def{},
-		root:     &node{},
-		maxDepth: maxDepth,
+		pkg:       kf.pkg,
+		instances: kf.instances,
+		merged:    kf.merged,
+		excluded:  kf.excluded,
+		imports:   map[string][]string{},
+		defs:      map[string]*def{},
+		root:      &node{},
+		maxDepth:  maxDepth,
 	}
 	ix.errors = append(ix.errors, kf.parseErrs...)
+	ix.errors = append(ix.errors, kf.tagErrs...)
 
 	sx := newSyntaxIndex()
 	for _, p := range kf.files {
@@ -200,23 +212,26 @@ func buildIndex(kf *kbFiles, maxDepth int) *index {
 	}
 
 	ctx := cuecontext.New()
-	var kb cue.Value
 	if len(kf.parseErrs) == 0 {
-		v, err := kf.eval(ctx)
-		if err != nil {
-			ix.errors = append(ix.errors, errorLines(err, kf)...)
-		} else {
-			ev := &evaluator{ix: ix}
+		for _, in := range kf.instances {
+			v, err := in.eval(ctx)
+			if err != nil {
+				for _, e := range errorLines(err, kf) {
+					if len(kf.instances) > 1 {
+						e = "instance " + in.name + ": " + e
+					}
+					ix.errors = append(ix.errors, e)
+				}
+				continue
+			}
+			ev := &evaluator{ix: ix, in: in.name, top: v}
 			ev.walk(v, nil)
-			kb = v
 		}
 	}
 	ix.merge(sx)
 	sh := &shaper{ctx: ctx}
 	sh.inherit(ix.root)
-	if kb.Exists() {
-		ix.resolve(kb, ix.root)
-	}
+	ix.resolve(ix.root)
 	ix.shape = sh.shape(ix.root, 0)
 	return ix
 }
@@ -247,8 +262,35 @@ func errorLines(err error, kf *kbFiles) []string {
 // ---------------------------------------------------------------------------
 // Evaluation pass
 
+// evaluator walks the value of one instance into the tree of the index.
 type evaluator struct {
-	ix *index
+	ix  *index
+	in  string    // name of the instance
+	top cue.Value // value of the instance
+}
+
+// visit records the value v of the path segs.
+func (ev *evaluator) visit(segs []string, v cue.Value) *node {
+	n := ev.ix.root.at(segs)
+	n.in = addUnique(n.in, ev.in)
+	if !n.val.Exists() && n.kind == "" {
+		n.val, n.top = v, ev.top
+		describe(n, v)
+		return n
+	}
+	// Another instance has the path too: keep what differs.
+	d := &node{}
+	describe(d, v)
+	if d.kind != "" && d.kind != n.kind {
+		n.kinds = addUnique(n.kinds, d.kind)
+	}
+	if d.value != "" && d.value != n.value {
+		n.more = addUnique(n.more, d.value)
+	}
+	if d.typ != n.typ {
+		n.mixedTyp = true
+	}
+	return n
 }
 
 func (ev *evaluator) walk(v cue.Value, segs []string) {
@@ -264,9 +306,7 @@ func (ev *evaluator) walk(v cue.Value, segs []string) {
 			ev.def(sub[0], fv)
 			continue
 		}
-		n := ev.ix.root.at(sub)
-		n.val = fv
-		describe(n, fv)
+		n := ev.visit(sub, fv)
 		switch sel.ConstraintType() {
 		case cue.OptionalConstraint:
 			n.optional = true
@@ -312,14 +352,15 @@ func (ev *evaluator) list(v cue.Value, segs []string) {
 	if elem.Exists() {
 		sub := extend(segs, elemSeg)
 		n := ev.ix.root.at(sub)
-		describe(n, elem)
+		n.in = addUnique(n.in, ev.in)
+		if n.kind == "" {
+			describe(n, elem)
+		}
 		ev.descend(elem, sub)
 	}
 	for i, e := range elems {
 		sub := extend(segs, fmt.Sprintf("[%d]", i))
-		n := ev.ix.root.at(sub)
-		n.val = e
-		describe(n, e)
+		ev.visit(sub, e)
 		ev.descend(e, sub)
 	}
 }
@@ -359,6 +400,11 @@ func describe(n *node, v cue.Value) {
 // def records a top-level definition with its expanded fields.
 func (ev *evaluator) def(name string, v cue.Value) {
 	d := ev.ix.def(name)
+	seen := len(d.in) > 0
+	d.in = addUnique(d.in, ev.in)
+	if seen {
+		return // the fields of the first instance that has it
+	}
 	var walk func(v cue.Value, prefix []string)
 	walk = func(v cue.Value, prefix []string) {
 		it, err := v.Fields(cue.Optional(true), cue.Patterns(true))
@@ -551,6 +597,7 @@ type shape struct {
 	match    string    // for a pattern of the KB: its label constraint
 	alias    string    // for a pattern of the KB: N in [N=string]
 	label    *labelRef // the value is computed from a pattern's label
+	in       []string  // instances that have the paths
 	kids     []*shape
 }
 
@@ -559,7 +606,8 @@ type shaper struct{ ctx *cue.Context }
 // shape returns the shape of n. depth is the number of labels above n.
 func (sh *shaper) shape(n *node, depth int) *shape {
 	s := &shape{seg: n.seg, count: 1, typ: n.typ, files: append([]string(nil), n.files...),
-		optional: n.optional, required: n.required, is: map[string]int{}}
+		optional: n.optional, required: n.required, is: map[string]int{},
+		mixedTyp: n.mixedTyp, in: append([]string(nil), n.in...)}
 	if n.typ != "" {
 		s.typed = 1
 	}
@@ -568,10 +616,13 @@ func (sh *shaper) shape(n *node, depth int) *shape {
 	}
 	s.label = n.label
 	if n.kind != "" {
-		s.kinds = []string{n.kind}
+		s.kinds = append([]string{n.kind}, n.kinds...)
 	}
 	if n.value != "" {
-		s.values, s.valued = []string{n.value}, 1
+		s.values, s.valued = append([]string{n.value}, n.more...), 1
+		if len(s.values) > maxExamples+1 {
+			s.values = s.values[:maxExamples+1]
+		}
 	}
 	for _, d := range n.is {
 		s.addIs(d, 1)
@@ -729,7 +780,8 @@ func (sh *shaper) apply(r, p *node) {
 //
 // A path declared as a definition that is itself a disjunction (#Any: #A |
 // #B) is resolved the same way, against the branches of the definition.
-func (ix *index) resolve(kb cue.Value, n *node) {
+func (ix *index) resolve(n *node) {
+	kb := n.top
 	candidates := append([]string(nil), n.oneOf...)
 	for i := 0; i < len(n.is); i++ {
 		if d, ok := ix.defs[n.is[i]]; ok {
@@ -762,7 +814,7 @@ func (ix *index) resolve(kb cue.Value, n *node) {
 		}
 	}
 	for _, c := range n.kids {
-		ix.resolve(kb, c)
+		ix.resolve(c)
 	}
 }
 
@@ -872,6 +924,9 @@ func (s *shape) merge(o *shape) {
 	for _, f := range o.files {
 		s.files = addUnique(s.files, f)
 	}
+	for _, i := range o.in {
+		s.in = addUnique(s.in, i)
+	}
 	for _, k := range o.keys {
 		if len(s.keys) < maxKeys {
 			s.keys = addUnique(s.keys, k)
@@ -918,18 +973,27 @@ func (ix *index) cue(cuePkg string) string {
 	type line struct {
 		key   string
 		s     *shape
-		count bool // write the count: the path is merged or under a merged one
+		count bool     // write the count: the path is merged or under a merged one
+		in    []string // instances, when they differ from the parent's
 	}
 	var lines []line
 	usedAt := map[string]map[string]int{}
 	usedOrd := map[string][]string{}
-	var walk func(s *shape, path []string)
-	walk = func(s *shape, path []string) {
+	all := ix.instanceNames()
+	var walk func(s *shape, path []string, parentIn []string)
+	walk = func(s *shape, path []string, parentIn []string) {
 		for _, c := range s.kids {
 			p := extend(path, c.seg)
 			k := key(p)
+			in := ix.ordered(c.in)
+			var show []string
+			if len(in) == 0 {
+				in = parentIn // known by syntax only
+			} else if len(all) > 1 && !equal(in, parentIn) {
+				show = in
+			}
 			if ix.maxDepth == 0 || len(p) <= ix.maxDepth {
-				lines = append(lines, line{k, c, s.count != 1 || c.count != 1})
+				lines = append(lines, line{k, c, s.count != 1 || c.count != 1, show})
 			}
 			for _, d := range c.isOrder {
 				for _, a := range ix.ancestors([]string{d}) {
@@ -942,10 +1006,10 @@ func (ix *index) cue(cuePkg string) string {
 					usedAt[a][k] += c.is[d]
 				}
 			}
-			walk(c, p)
+			walk(c, p, in)
 		}
 	}
-	walk(ix.shape, nil)
+	walk(ix.shape, nil, all)
 
 	var b strings.Builder
 	b.WriteString(strings.Replace(schema, "package kbindex", "package "+cuePkg, 1))
@@ -953,6 +1017,16 @@ func (ix *index) cue(cuePkg string) string {
 	b.WriteString("// Data\n\n")
 
 	fmt.Fprintf(&b, "pkg: %s\n", q(ix.pkg))
+	if ix.merged {
+		b.WriteString("layout: \"merged\"\n")
+	}
+	if len(all) > 1 {
+		b.WriteString("instances: {\n")
+		for _, in := range ix.instances {
+			fmt.Fprintf(&b, "\t%s: {files: %s}\n", q(in.name), list(in.own))
+		}
+		b.WriteString("}\n")
+	}
 	if len(ix.impOrd) > 0 {
 		b.WriteString("imports: {\n")
 		for _, p := range ix.impOrd {
@@ -987,6 +1061,9 @@ func (ix *index) cue(cuePkg string) string {
 		if len(d.oneOf) > 0 {
 			parts = append(parts, "oneOf: "+list(d.oneOf))
 		}
+		if in := ix.ordered(d.in); len(all) > 1 && len(in) > 0 && !equal(in, all) {
+			parts = append(parts, "in: "+list(in))
+		}
 		if len(d.fields) > 0 {
 			var fs []string
 			for _, f := range d.fields {
@@ -1007,7 +1084,11 @@ func (ix *index) cue(cuePkg string) string {
 
 	b.WriteString("paths: {\n")
 	for _, l := range lines {
-		fmt.Fprintf(&b, "\t%s: {%s}\n", q(l.key), strings.Join(l.s.fields(l.count), ", "))
+		parts := l.s.fields(l.count)
+		if len(l.in) > 0 {
+			parts = append(parts, "in: "+list(l.in))
+		}
+		fmt.Fprintf(&b, "\t%s: {%s}\n", q(l.key), strings.Join(parts, ", "))
 	}
 	b.WriteString("}\n")
 	return b.String()
@@ -1097,6 +1178,38 @@ func (s *shape) isStruct() bool {
 		return len(s.kids) > 0
 	}
 	return contains(s.kinds, "struct")
+}
+
+// instanceNames returns the names of the instances, in order.
+func (ix *index) instanceNames() []string {
+	var ns []string
+	for _, in := range ix.instances {
+		ns = append(ns, in.name)
+	}
+	return ns
+}
+
+// ordered returns the instances of names in the order of the index.
+func (ix *index) ordered(names []string) []string {
+	var out []string
+	for _, in := range ix.instances {
+		if contains(names, in.name) {
+			out = append(out, in.name)
+		}
+	}
+	return out
+}
+
+func equal(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func q(s string) string { return literal.String.Quote(s) }

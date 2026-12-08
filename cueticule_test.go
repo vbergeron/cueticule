@@ -18,7 +18,7 @@ const kbDir = "testdata/kb"
 // indexText runs the index subcommand's pipeline on the KB at dir.
 func indexText(t *testing.T, dir string) string {
 	t.Helper()
-	kf, err := loadKB(dir, "", nil)
+	kf, err := loadKB(dir, kbOpts{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,14 +63,14 @@ func TestIndexSatisfiesItsSchema(t *testing.T) {
 func TestIndexShape(t *testing.T) {
 	containsAll(t, indexText(t, kbDir),
 		// the fields of a pattern are merged, with their types counted
-		`"services.[string].[string]": {kind: "struct", count: 2, keys: ["db", "web"], is: {"#ReplicatedDB": 1, "#WebApp": 1}, pattern: {match: "string", alias: "Name"}, files: ["env/prod.cue", "svc/base.cue", "svc/pay.cue"]}`,
+		`"services.[string].[string]": {kind: "struct", count: 2, keys: ["db", "web"], is: {"#ReplicatedDB": 1, "#WebApp": 1}, pattern: {match: "string", alias: "Name"}, files: ["svc/base.cue", "svc/pay.cue", "svc/prod.cue"]}`,
 		// values that differ give examples; a lower count means "not in all"
 		`"services.[string].[string].replicas": {kind: "int", count: 2, examples: [3, 2]}`,
 		`"services.[string].[string].volume": {kind: "string", count: 1, value: "pay-data"}`,
 		// the fields a comprehension generates are merged under its label
-		`"monitors.(\\(team)-\\(k))": {kind: "struct", count: 2, keys: ["pay-db", "pay-web"], files: ["env/prod.cue"]}`,
+		`"monitors.(\\(team)-\\(k))": {kind: "struct", count: 2, keys: ["pay-db", "pay-web"], files: ["svc/prod.cue"]}`,
 		// defaults and optional fields
-		`"team": {kind: "string", value: "platform", type: "string | *\"platform\"", optional: true}`,
+		`"team": {kind: "string", value: "platform", type: "string | *\"platform\"", optional: true, in: ["svc"]}`,
 		// the taxonomy, both ways, and where each type is used
 		`"#Stateless": {files: ["base.cue"], embeds: ["#Workload"], embeddedBy: ["#WebApp", "#ReplicatedDB"], fields: {"name": "string", "replicas": "int & >=2"}, usedAt: {"services.[string].[string]": 2}}`,
 	)
@@ -276,7 +276,7 @@ func TestIndexModule(t *testing.T) {
 		t.Errorf("the module does not evaluate:\n%s", got)
 	}
 
-	kf, err := loadKB(modDir, "", []string{"prod", "env=prod"})
+	kf, err := loadKB(modDir, kbOpts{tags: []string{"prod", "env=prod"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -296,12 +296,12 @@ func TestQueryTags(t *testing.T) {
 		tags []string
 		want string
 	}{{nil, `env: "dev"`}, {[]string{"env=prod"}, `env: "prod"`}} {
-		out, code, msg := query(modDir, "", tt.tags, `env: _`)
+		out, code, msg := query(modDir, kbOpts{tags: tt.tags}, "", `env: _`)
 		if code != 0 || strings.TrimSpace(out) != tt.want {
 			t.Errorf("tags %v: exit %d, got %q, want %q: %s", tt.tags, code, out, tt.want, msg)
 		}
 	}
-	out, _, _ := query(modDir, "", []string{"prod"}, `services: batch: port: _`)
+	out, _, _ := query(modDir, kbOpts{tags: []string{"prod"}}, "", `services: batch: port: _`)
 	if !strings.Contains(out, "9000") {
 		t.Errorf("prod.cue is not read with the prod tag: %q", out)
 	}
@@ -314,6 +314,51 @@ func TestIndexUnresolvedImport(t *testing.T) {
 		"a.cue": "package kb\nimport \"example.com/lib\"\nx: lib.y\n",
 	})
 	containsAll(t, indexText(t, dir), `errors: [`, `"x": {}`)
+}
+
+// Like CUE, each folder is an instance with the files of its parents. The
+// index merges them and says, with in, which instances have a path.
+func TestIndexInstances(t *testing.T) {
+	got := indexText(t, "testdata/envs")
+	containsAll(t, got,
+		"instances: {\n\t\".\": {files: [\"base.cue\"]}\n\t\"dev\": {files: [\"dev/dev.cue\"]}\n\t\"prod\": {files: [\"prod/prod.cue\"]}\n}",
+		`"#Svc": {files: ["base.cue"], fields:`,
+		`"#Paged": {files: ["prod/prod.cue"], in: ["prod"],`,
+		`"services": {kind: "struct", files: ["base.cue", "dev/dev.cue", "prod/prod.cue"]}`,
+		`"services.[string]": {kind: "struct", count: 2, keys: ["api", "web"], is: ["#Svc"], pattern: {match: "string", alias: "N"}, files: ["base.cue", "dev/dev.cue", "prod/prod.cue"], in: ["dev", "prod"]}`,
+		// the instances give api different values
+		`"services.[string].replicas": {kind: "int", count: 2, examples: [1, 3, 2]}`,
+		`"debug": {kind: "bool", value: true, in: ["dev"]}`,
+	)
+	if strings.Contains(got, "errors:") || strings.Contains(got, "layout:") {
+		t.Errorf("unexpected errors or layout:\n%s", got)
+	}
+}
+
+// In a module, a folder below the module root also gets the files of the
+// package in its parent folders.
+func TestIndexModuleParents(t *testing.T) {
+	containsAll(t, indexText(t, modDir+"/svc"),
+		`"#Service": {files: ["../base.cue"]`,
+		`"services.[string]": {kind: "struct", count: 2, keys: ["api", "web"], is: ["#Service"]`,
+	)
+}
+
+// A KB that uses the types of a sibling folder evaluates with -merge only.
+func TestIndexMerge(t *testing.T) {
+	containsAll(t, indexText(t, "testdata/merged"),
+		`"instance data: v: reference \"#T\" not found (data/data.cue:3)"`,
+		`"#T": {files: ["types/types.cue"], in: ["types"]`,
+	)
+	kf, err := loadKB("testdata/merged", kbOpts{merge: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := buildIndex(kf, 0).cue("kbindex")
+	containsAll(t, got, `layout: "merged"`, `"v.x": {kind: "int", value: 1}`)
+	if strings.Contains(got, "errors:") || strings.Contains(got, "instances:") {
+		t.Errorf("the merged KB has errors or instances:\n%s", got)
+	}
 }
 
 // An index written inside the KB is skipped by the next run.
@@ -336,7 +381,7 @@ func TestQueryIndex(t *testing.T) {
 		`defs: "#Workload": usedAt: _`:      `"services.[string].[string]": 2`,
 		`paths: [=~"\\.volume$"]: value: _`: `"services.[string].[string].volume": value: "pay-data"`,
 	} {
-		out, code, msg := query(file, "", nil, term)
+		out, code, msg := query(file, kbOpts{}, "", term)
 		if code != 0 {
 			t.Fatalf("%s: exit %d: %s", term, code, msg)
 		}
@@ -344,7 +389,7 @@ func TestQueryIndex(t *testing.T) {
 	}
 
 	// A pattern lists only the entries that have the field asked for.
-	out, _, _ := query(file, "", nil, `paths: [=~"^services\\."]: is: _`)
+	out, _, _ := query(file, kbOpts{}, "", `paths: [=~"^services\\."]: is: _`)
 	containsAll(t, out, `"services.[string].[string]": is: {`)
 	if strings.Contains(out, "is: []") {
 		t.Errorf("entries without is are listed:\n%s", out)
@@ -406,7 +451,7 @@ func TestQuery(t *testing.T) {
 	}}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			out, code, msg := query(kbDir, "", nil, tt.term)
+			out, code, msg := query(kbDir, kbOpts{}, "", tt.term)
 			if code != tt.code {
 				t.Fatalf("exit %d, want %d\nstdout: %s\nstderr: %s", code, tt.code, out, msg)
 			}
@@ -418,7 +463,7 @@ func TestQuery(t *testing.T) {
 		})
 	}
 	t.Run("regular expression pattern excludes", func(t *testing.T) {
-		out, _, _ := query(kbDir, "", nil, `monitors: [=~"-db$"]: target: _`)
+		out, _, _ := query(kbDir, kbOpts{}, "", `monitors: [=~"-db$"]: target: _`)
 		if strings.Contains(out, "pay-web") {
 			t.Errorf("pay-web matched =~\"-db$\":\n%s", out)
 		}
@@ -472,7 +517,7 @@ func TestSelectQuery(t *testing.T) {
 	}}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			out, code, msg := selectQuery(kbDir, "", nil, tt.term)
+			out, code, msg := selectQuery(kbDir, kbOpts{}, "", tt.term)
 			if code != tt.code {
 				t.Fatalf("exit %d, want %d\nstdout: %s\nstderr: %s", code, tt.code, out, msg)
 			}
@@ -494,7 +539,7 @@ func TestSelectQuery(t *testing.T) {
 	if err := os.WriteFile(file, []byte(indexText(t, kbDir)), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	out, code, msg := selectQuery(file, "", nil, `paths: [string]: kind: "int"`)
+	out, code, msg := selectQuery(file, kbOpts{}, "", `paths: [string]: kind: "int"`)
 	if code != 0 {
 		t.Fatalf("exit %d: %s", code, msg)
 	}
@@ -504,10 +549,88 @@ func TestSelectQuery(t *testing.T) {
 	}
 }
 
+// query runs on the instances that have the paths of the term. Answers
+// that differ get a header each.
+func TestQueryInstances(t *testing.T) {
+	const dir = "testdata/envs"
+	tests := []struct {
+		name  string
+		in    string
+		sel   bool
+		term  string
+		code  int
+		want  []string // substrings of stdout (code 0) or stderr (otherwise)
+		exact string   // the whole stdout, if set
+	}{{
+		name:  "one instance has the path",
+		term:  `services: web: replicas: _`,
+		exact: "services: web: replicas: 2\n",
+	}, {
+		name: "instances differ",
+		term: `services: api: replicas: _`,
+		want: []string{"// instance: dev\nservices: api: replicas: 1", "// instance: prod\nservices: api: replicas: 3"},
+	}, {
+		name:  "instances agree",
+		term:  `#Svc: name: _`,
+		exact: "#Svc: name: string\n",
+	}, {
+		name: "a conflict in one instance fails",
+		term: `services: api: replicas: 3`,
+		code: 1,
+		want: []string{"instance dev: services.api.replicas: conflicting values"},
+	}, {
+		name:  "choose the instance",
+		in:    "prod",
+		term:  `services: api: replicas: 3`,
+		exact: "services: api: replicas: 3\n",
+	}, {
+		name: "unknown instance",
+		in:   "nope",
+		term: `_`,
+		code: 1,
+		want: []string{`no instance "nope"; the instances are [".", "dev", "prod"]`},
+	}, {
+		name: "select keeps the instances that match",
+		sel:  true,
+		term: `services: [string]: replicas: >1`,
+		want: []string{"// instance: prod\nservices: {"},
+	}}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			run := query
+			if tt.sel {
+				run = selectQuery
+			}
+			out, code, msg := run(dir, kbOpts{}, tt.in, tt.term)
+			if code != tt.code {
+				t.Fatalf("exit %d, want %d\nstdout: %s\nstderr: %s", code, tt.code, out, msg)
+			}
+			if tt.exact != "" && out != tt.exact {
+				t.Errorf("stdout %q, want %q", out, tt.exact)
+			}
+			got := out
+			if code != 0 {
+				got = msg
+			}
+			containsAll(t, got, tt.want...)
+		})
+	}
+}
+
+func TestQueryMerge(t *testing.T) {
+	if _, code, _ := query("testdata/merged", kbOpts{}, "", `v: x: _`); code != 1 {
+		t.Errorf("exit %d without -merge, want 1", code)
+	}
+	out, code, msg := query("testdata/merged", kbOpts{merge: true}, "", `v: x: _`)
+	if code != 0 || out != "v: x: 1\n" {
+		t.Errorf("exit %d, stdout %q, stderr %q", code, out, msg)
+	}
+}
+
 // query refuses a KB with a syntax error instead of evaluating part of it.
 func TestQueryParseError(t *testing.T) {
 	dir := writeKB(t, map[string]string{"a.cue": "package kb\nx: 1 +\n"})
-	_, code, msg := query(dir, "", nil, `x: _`)
+	_, code, msg := query(dir, kbOpts{}, "", `x: _`)
 	if code != 1 || !strings.Contains(msg, "does not parse") {
 		t.Errorf("exit %d, stderr %q", code, msg)
 	}
