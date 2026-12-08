@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -56,31 +57,71 @@ func TestIndexSatisfiesItsSchema(t *testing.T) {
 	}
 }
 
-// Each path is one line: these are the lines an agent greps for.
-func TestIndexLines(t *testing.T) {
+// The index describes the shape of the KB: these are the lines an agent
+// reads and greps.
+func TestIndexShape(t *testing.T) {
 	containsAll(t, indexText(t, kbDir),
-		// typed by evaluation, declared as a definition
-		`"services.pay.db": {kind: "struct", is: ["#ReplicatedDB"], at: {"env/prod.cue:3": "{…}", "svc/pay.cue:3": "#ReplicatedDB & {…}"}}`,
-		// several sites, final value
-		`"services.pay.db.replicas": {kind: "int", value: 3, at: {"env/prod.cue:3": ">=3", "svc/pay.cue:4": "3"}}`,
-		// fields with no declaration of their own say where they come from
-		`"services.pay.db.port": {kind: "int", value: 5432, type: "*5432 | 3306", via: "#Database.port"}`,
-		`"services.pay.db.name": {kind: "string", value: "db", via: "services.[string].[string].name"}`,
-		`"monitors.\"pay-db\".target": {kind: "string", value: "db", via: "monitors.(\\(team)-\\(k)).target"}`,
+		// the fields of a pattern are merged, with their types counted
+		`"services.[string].[string]": {kind: "struct", count: 2, keys: ["db", "web"], is: {"#ReplicatedDB": 1, "#WebApp": 1}, files: ["env/prod.cue", "svc/base.cue", "svc/pay.cue"]}`,
+		// values that differ give examples; a lower count means "not in all"
+		`"services.[string].[string].replicas": {kind: "int", count: 2, examples: [3, 2], files: ["env/prod.cue", "svc/pay.cue"]}`,
+		`"services.[string].[string].volume": {kind: "string", count: 1, value: "pay-data", files: ["svc/pay.cue"]}`,
+		// the fields a comprehension generates are merged under its label
+		`"monitors.(\\(team)-\\(k))": {kind: "struct", count: 2, keys: ["pay-db", "pay-web"], files: ["env/prod.cue"]}`,
 		// defaults and optional fields
-		`"team": {kind: "string", value: "platform", type: "string | *\"platform\"", optional: true`,
-		// the taxonomy, both ways, with instances
-		`"#Stateless": {at: ["base.cue:8-11"], embeds: ["#Workload"], embeddedBy: ["#WebApp", "#ReplicatedDB"]`,
-		`instances: ["services.pay.db", "services.pay.web"]}`,
-		// files and what they declare
-		`"svc/pay.cue": ["services", "services.pay", "\"x-legacy\""]`,
+		`"team": {kind: "string", value: "platform", type: "string | *\"platform\"", optional: true, files: ["svc/base.cue"]}`,
+		// the taxonomy, both ways, and where each type is used
+		`"#Stateless": {files: ["base.cue"], embeds: ["#Workload"], embeddedBy: ["#WebApp", "#ReplicatedDB"], fields: {"name": "string", "replicas": "int & >=2"}, usedAt: {"services.[string].[string]": 2}}`,
 	)
 }
 
-// Patterns that evaluation copies onto each instance are not listed again.
-func TestIndexNoCopiedPatterns(t *testing.T) {
-	if got := indexText(t, kbDir); strings.Contains(got, `"services.pay.[string]`) {
-		t.Errorf("copied pattern listed:\n%s", got)
+func TestIndexShapes(t *testing.T) {
+	got := indexText(t, "testdata/shapes")
+	containsAll(t, got,
+		// a type given through a pattern applies to each of its fields
+		`"apps.[string]": {kind: "struct", count: 2, keys: ["web", "api"], is: ["#App"], files: ["shapes.cue"]}`,
+		`usedAt: {"apps.[string]": 2}`,
+		// each field goes to the pattern that its name matches
+		`"x.[=~\"^a\"]": {kind: "struct", keys: ["alpha"]`,
+		`"x.[=~\"^b\"]": {kind: "struct", keys: ["beta"]`,
+		// similar structs are merged without a pattern
+		`"envs.[string]": {kind: "struct", count: 3, keys: ["dev", "staging", "prod"], inferred: true, files: ["shapes.cue"]}`,
+		`"envs.[string].backup": {kind: "bool", count: 1, value: true`,
+		// different structs stay apart
+		`"config.db.host": {kind: "string", value: "db.local"`,
+		`"config.cache.ttlSeconds": {kind: "int", value: 60`,
+	)
+}
+
+// The same KB gives the same index, byte for byte.
+func TestIndexIsStable(t *testing.T) {
+	for _, dir := range []string{kbDir, "testdata/shapes"} {
+		first := indexText(t, dir)
+		for i := 0; i < 5; i++ {
+			if indexText(t, dir) != first {
+				t.Fatalf("%s: the index changed between two runs", dir)
+			}
+		}
+	}
+}
+
+// Many paths with the same shape take one entry each, not one per path.
+func TestIndexSize(t *testing.T) {
+	files := map[string]string{"base.cue": "package kb\n#S: {name: string, replicas: int}\nservices: [string]: [N=string]: #S & {name: N}\n"}
+	for team := 0; team < 20; team++ {
+		var b strings.Builder
+		b.WriteString("package kb\n")
+		for svc := 0; svc < 25; svc++ {
+			fmt.Fprintf(&b, "services: team%d: svc%d: replicas: %d\n", team, svc, 1+svc%3)
+		}
+		files[fmt.Sprintf("team%d.cue", team)] = b.String()
+	}
+	got := indexText(t, writeKB(t, files))
+	// the type of the inner pattern reaches the 500 services
+	containsAll(t, got, `"services.[string].[string]": {kind: "struct", count: 500, keys: ["svc0", `, `is: ["#S"]`)
+	// services, its two levels of patterns, name and replicas
+	if n := strings.Count(got, "\n\t\"services"); n != 5 {
+		t.Errorf("%d entries under services, want 5:\n%s", n, got)
 	}
 }
 
@@ -88,8 +129,8 @@ func TestIndexNoCopiedPatterns(t *testing.T) {
 func TestIndexQuotedLabel(t *testing.T) {
 	dir := writeKB(t, map[string]string{"a.cue": "package kb\n\"#A\": 1\n#A: {x: 1}\n"})
 	containsAll(t, indexText(t, dir),
-		`"\"#A\"": {kind: "int", value: 1`,
-		`"#A": {at: ["a.cue:3"], fields: {"x": "1"}}`,
+		`"\"#A\"": {kind: "int", value: 1, files: ["a.cue"]}`,
+		`"#A": {files: ["a.cue"], fields: {"x": "1"}}`,
 	)
 }
 
@@ -102,7 +143,7 @@ func TestIndexBrokenKB(t *testing.T) {
 	got := indexText(t, dir)
 	containsAll(t, got,
 		`errors: [`, `conflicting values`,
-		`"x.y": {at: {"a.cue:2": "1", "b.cue:2": "2"}}`,
+		`"x.y": {files: ["a.cue", "b.cue"]}`,
 	)
 	if v := cuecontext.New().CompileString(got); v.Validate(cue.Concrete(true)) != nil {
 		t.Errorf("index of a broken KB is not valid: %v", v.Validate())
@@ -125,9 +166,9 @@ func TestIndexSkipsGenerated(t *testing.T) {
 func TestQueryIndex(t *testing.T) {
 	file := filepath.Join(writeKB(t, map[string]string{"kbindex.cue": indexText(t, kbDir)}), "kbindex.cue")
 	for term, want := range map[string]string{
-		`defs: "#ReplicatedDB": embeds: _`:               `["#Database", "#Stateless"]`,
-		`defs: "#Workload": instances: _`:                `["services.pay.db", "services.pay.web"]`,
-		`paths: [=~"^services\\.pay\\.db\\."]: value: _`: `"services.pay.db.volume": value: "pay-data"`,
+		`defs: "#ReplicatedDB": embeds: _`:  `["#Database", "#Stateless"]`,
+		`defs: "#Workload": usedAt: _`:      `"services.[string].[string]": 2`,
+		`paths: [=~"\\.volume$"]: value: _`: `"services.[string].[string].volume": value: "pay-data"`,
 	} {
 		out, code, msg := query(file, "", term)
 		if code != 0 {
@@ -138,7 +179,7 @@ func TestQueryIndex(t *testing.T) {
 
 	// A pattern lists only the entries that have the field asked for.
 	out, _, _ := query(file, "", `paths: [=~"^services\\."]: is: _`)
-	containsAll(t, out, `"services.pay.db": is: ["#ReplicatedDB"]`)
+	containsAll(t, out, `"services.[string].[string]": is: {`)
 	if strings.Contains(out, "is: []") {
 		t.Errorf("entries without is are listed:\n%s", out)
 	}
