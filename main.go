@@ -3,8 +3,8 @@
 //
 // Usage:
 //
-//	cueticule index [-pkg name] [-cuepkg name] [-depth n] [-o file] <dir|file>
-//	cueticule query [-pkg name] [-f termfile] <dir|file> [term]
+//	cueticule index [-pkg name] [-t tag]... [-cuepkg name] [-depth n] [-o file] <dir|file>
+//	cueticule query [-pkg name] [-t tag]... [-f termfile] <dir|file> [term]
 //	cueticule guide
 //
 // index writes an index of the KB: its definitions (the types and their
@@ -23,8 +23,8 @@ import (
 const usage = `cueticule — make an agent aware of how a CUE knowledge base is organized and typed
 
 usage:
-  cueticule index [-pkg name] [-cuepkg name] [-depth n] [-o file] <dir|file>
-  cueticule query [-pkg name] [-f termfile] <dir|file> [term]
+  cueticule index [-pkg name] [-t tag]... [-cuepkg name] [-depth n] [-o file] <dir|file>
+  cueticule query [-pkg name] [-t tag]... [-f termfile] <dir|file> [term]
   cueticule guide
 
 index  writes a one-line-per-path index of the KB, in CUE

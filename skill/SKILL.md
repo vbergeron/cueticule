@@ -32,10 +32,12 @@ the final values and checks values against the KB.
    cueticule index -o /tmp/kbindex.cue ./kb
    ```
 
-2. If the folder has more than one package, add `-pkg <name>`.
-3. Read all of the index. It is short: it shows the shape of the KB, not
+2. If the tool cannot choose the package, add `-pkg <name>`.
+3. If the KB uses build tags, give each tag with `-t`, as with the `cue`
+   command: `-t prod` or `-t env=prod`. Give the same tags to `query`.
+4. Read all of the index. It is short: it shows the shape of the KB, not
    each value.
-4. If the index is too long, make it again with `-depth 3`. The index then
+5. If the index is too long, make it again with `-depth 3`. The index then
    shows only the paths with three labels or fewer.
 
 NOTE: Each entry of the index is on one line.
@@ -84,6 +86,9 @@ some of the parent paths do not have this field.
 
 The `errors` block shows only if the KB does not evaluate. In this
 condition, the paths have no `kind`, `value` or `type`.
+
+The `excluded` block shows the files that a build attribute such as
+`@if(prod)` removes for the tags. The index does not describe these files.
 
 CAUTION: If the index has an `errors` block, correct the errors first. Do
 not trust the paths until the KB evaluates.
@@ -183,7 +188,5 @@ that you ask for.
   the KB.
 - The comment `// not in KB` in a result shows a path that is in the term
   but not in the KB. Find the correct path in the index.
-- The tool does not use the CUE module loader. Imports from the CUE
-  standard library work. Imports from other modules do not work.
 - The tool does not read an index file that is in the KB folder. After you
   change the KB, make the index again.

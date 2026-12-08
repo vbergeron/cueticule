@@ -36,8 +36,10 @@ func runQuery(args []string) int {
 	fs := flag.NewFlagSet("query", flag.ExitOnError)
 	pkg := fs.String("pkg", "", "package to query (default: the only package found)")
 	termFile := fs.String("f", "", "read the term from this file (- for stdin) instead of the command line")
+	var tags tagFlags
+	fs.Var(&tags, "t", tagUsage)
 	fs.Usage = func() {
-		fmt.Fprintf(os.Stderr, "usage: cueticule query [-pkg name] [-f termfile] <dir|file> [term]\n")
+		fmt.Fprintf(os.Stderr, "usage: cueticule query [-pkg name] [-t tag]... [-f termfile] <dir|file> [term]\n")
 		fs.PrintDefaults()
 	}
 	fs.Parse(args)
@@ -63,7 +65,7 @@ func runQuery(args []string) int {
 		return 2
 	}
 
-	out, code, msg := query(fs.Arg(0), *pkg, src)
+	out, code, msg := query(fs.Arg(0), *pkg, tags, src)
 	fmt.Fprint(os.Stderr, msg)
 	fmt.Print(out)
 	return code
@@ -72,8 +74,8 @@ func runQuery(args []string) int {
 // query unifies the term src with the KB at root. It returns the projected
 // result, the exit code (0 ok, 1 conflict or broken KB, 2 bad term), and an
 // error message for stderr.
-func query(root, pkg, src string) (out string, code int, msg string) {
-	kf, err := load(root, pkg)
+func query(root, pkg string, tags []string, src string) (out string, code int, msg string) {
+	kf, err := loadKB(root, pkg, tags)
 	if err != nil {
 		return "", 1, "cueticule: " + err.Error() + "\n"
 	}

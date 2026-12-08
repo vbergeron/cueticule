@@ -38,12 +38,15 @@ jobs:
       - name: go test
         run: go test -race ./...
 
-      - name: Index the test KB and vet it with cue
+      - name: Index the test KBs and vet the indexes with cue
         run: |
           go build -o "$RUNNER_TEMP/cueticule" .
-          "$RUNNER_TEMP/cueticule" index -o "$RUNNER_TEMP/kbindex.cue" testdata/kb
           CUE_VERSION=$(go list -m -f '{{.Version}}' cuelang.org/go)
-          go run "cuelang.org/go/cmd/cue@$CUE_VERSION" vet -c "$RUNNER_TEMP/kbindex.cue"
+          for kb in testdata/kb testdata/shapes testdata/mod; do
+            "$RUNNER_TEMP/cueticule" index -o "$RUNNER_TEMP/v.cue" "$kb"
+            go run "cuelang.org/go/cmd/cue@$CUE_VERSION" vet -c "$RUNNER_TEMP/v.cue"
+          done
+          "$RUNNER_TEMP/cueticule" index -o "$RUNNER_TEMP/kbindex.cue" testdata/kb
 
       - name: Query works on the KB and on its index, and the guide prints
         run: |

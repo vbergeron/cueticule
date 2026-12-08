@@ -34,7 +34,7 @@ cueticule guide > .claude/skills/cueticule/SKILL.md
 ## index
 
 ```sh
-cueticule index [-pkg name] [-cuepkg kbindex] [-depth n] [-o kbindex.cue] <dir|file>
+cueticule index [-pkg name] [-t tag]... [-cuepkg kbindex] [-depth n] [-o kbindex.cue] <dir|file>
 ```
 
 The index describes the **shape** of the KB, not each of its values.
@@ -87,10 +87,18 @@ does not evaluate, the index lists the `errors` and the declarations,
 without types. An index written inside the KB folder is skipped by later
 runs.
 
+All `.cue` files of the package under the folder are evaluated together,
+through CUE's loader. If a `cue.mod` is at or above the folder, imports of
+the module and of its dependencies resolve. When the folder holds several
+packages, the one with files at the top of the folder is taken; else choose
+with `-pkg`. `-t` sets build tags, as with `cue -t`: `-t prod` keeps the files
+marked `@if(prod)`, and `-t env=prod` fills a field marked `@tag(env)`. The
+index lists in `excluded` the files that a build attribute removes.
+
 ## query
 
 ```sh
-cueticule query [-pkg name] [-f termfile|-] <dir|file> [term]
+cueticule query [-pkg name] [-t tag]... [-f termfile|-] <dir|file> [term]
 ```
 
 The term is ordinary CUE, unified with the whole KB:
@@ -133,9 +141,8 @@ paths: "services.[string].[string]": is: {
 
 ## Limitations
 
-- Files are loaded without CUE's module loader. All `.cue` files of the
-  package under the folder are evaluated together. Imports from the standard
-  library work, but imports of other modules do not resolve yet.
+- All `.cue` files of the package under the folder form one instance, also
+  those in subfolders. CUE itself builds one instance per folder.
 - Definitions are closed, so a term like `x: #Stateless` fails on a value that
   is a more specific `#Stateless` with extra fields. Unification answers "is it
   exactly compatible?" and not "is it a subtype?". The index's `usedAt`

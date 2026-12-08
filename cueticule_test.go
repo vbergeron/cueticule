@@ -18,7 +18,7 @@ const kbDir = "testdata/kb"
 // indexText runs the index subcommand's pipeline on the KB at dir.
 func indexText(t *testing.T, dir string) string {
 	t.Helper()
-	kf, err := load(dir, "")
+	kf, err := loadKB(dir, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -260,6 +260,62 @@ func TestIndexBrokenKB(t *testing.T) {
 	}
 }
 
+const modDir = "testdata/mod"
+
+// A KB in a CUE module: its imports resolve, the package at the top is
+// chosen, and build attributes follow the tags.
+func TestIndexModule(t *testing.T) {
+	got := indexText(t, modDir)
+	containsAll(t, got,
+		`imports: {`+"\n\t"+`"example.com/kb/lib": ["base.cue"]`,
+		`excluded: ["svc/prod.cue"]`,
+		`"services.[string]": {kind: "struct", count: 2, keys: ["api", "web"], is: ["#Service"]`,
+		`"env": {kind: "string", value: "dev", type: "*\"dev\" | \"prod\""}`,
+	)
+	if strings.Contains(got, "errors:") {
+		t.Errorf("the module does not evaluate:\n%s", got)
+	}
+
+	kf, err := loadKB(modDir, "", []string{"prod", "env=prod"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got = buildIndex(kf, 0).cue("kbindex")
+	containsAll(t, got,
+		`keys: ["api", "batch", "web"]`,
+		`"env": {kind: "string", value: "prod"}`,
+	)
+	if strings.Contains(got, "excluded:") {
+		t.Errorf("prod.cue is excluded with the prod tag:\n%s", got)
+	}
+}
+
+// query follows the tags too: @tag sets a value and @if adds a file.
+func TestQueryTags(t *testing.T) {
+	for _, tt := range []struct {
+		tags []string
+		want string
+	}{{nil, `env: "dev"`}, {[]string{"env=prod"}, `env: "prod"`}} {
+		out, code, msg := query(modDir, "", tt.tags, `env: _`)
+		if code != 0 || strings.TrimSpace(out) != tt.want {
+			t.Errorf("tags %v: exit %d, got %q, want %q: %s", tt.tags, code, out, tt.want, msg)
+		}
+	}
+	out, _, _ := query(modDir, "", []string{"prod"}, `services: batch: port: _`)
+	if !strings.Contains(out, "9000") {
+		t.Errorf("prod.cue is not read with the prod tag: %q", out)
+	}
+}
+
+// Without a module, an import that is not in the standard library is an
+// error of the index, not a crash.
+func TestIndexUnresolvedImport(t *testing.T) {
+	dir := writeKB(t, map[string]string{
+		"a.cue": "package kb\nimport \"example.com/lib\"\nx: lib.y\n",
+	})
+	containsAll(t, indexText(t, dir), `errors: [`, `"x": {}`)
+}
+
 // An index written inside the KB is skipped by the next run.
 func TestIndexSkipsGenerated(t *testing.T) {
 	dir := writeKB(t, map[string]string{"a.cue": "package kb\nx: 1\n"})
@@ -280,7 +336,7 @@ func TestQueryIndex(t *testing.T) {
 		`defs: "#Workload": usedAt: _`:      `"services.[string].[string]": 2`,
 		`paths: [=~"\\.volume$"]: value: _`: `"services.[string].[string].volume": value: "pay-data"`,
 	} {
-		out, code, msg := query(file, "", term)
+		out, code, msg := query(file, "", nil, term)
 		if code != 0 {
 			t.Fatalf("%s: exit %d: %s", term, code, msg)
 		}
@@ -288,7 +344,7 @@ func TestQueryIndex(t *testing.T) {
 	}
 
 	// A pattern lists only the entries that have the field asked for.
-	out, _, _ := query(file, "", `paths: [=~"^services\\."]: is: _`)
+	out, _, _ := query(file, "", nil, `paths: [=~"^services\\."]: is: _`)
 	containsAll(t, out, `"services.[string].[string]": is: {`)
 	if strings.Contains(out, "is: []") {
 		t.Errorf("entries without is are listed:\n%s", out)
@@ -346,7 +402,7 @@ func TestQuery(t *testing.T) {
 	}}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			out, code, msg := query(kbDir, "", tt.term)
+			out, code, msg := query(kbDir, "", nil, tt.term)
 			if code != tt.code {
 				t.Fatalf("exit %d, want %d\nstdout: %s\nstderr: %s", code, tt.code, out, msg)
 			}
@@ -358,7 +414,7 @@ func TestQuery(t *testing.T) {
 		})
 	}
 	t.Run("regular expression pattern excludes", func(t *testing.T) {
-		out, _, _ := query(kbDir, "", `monitors: [=~"-db$"]: target: _`)
+		out, _, _ := query(kbDir, "", nil, `monitors: [=~"-db$"]: target: _`)
 		if strings.Contains(out, "pay-web") {
 			t.Errorf("pay-web matched =~\"-db$\":\n%s", out)
 		}
@@ -368,7 +424,7 @@ func TestQuery(t *testing.T) {
 // query refuses a KB with a syntax error instead of evaluating part of it.
 func TestQueryParseError(t *testing.T) {
 	dir := writeKB(t, map[string]string{"a.cue": "package kb\nx: 1 +\n"})
-	_, code, msg := query(dir, "", `x: _`)
+	_, code, msg := query(dir, "", nil, `x: _`)
 	if code != 1 || !strings.Contains(msg, "does not parse") {
 		t.Errorf("exit %d, stderr %q", code, msg)
 	}
