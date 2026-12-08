@@ -113,6 +113,7 @@ type node struct {
 	optional bool
 	required bool
 	declared bool   // a file declares this path itself
+	index    bool   // an element of a list: [0], [1], ...
 	wild     string // sPattern for [..], sDynamic for (..), else ""
 	kids     []*node
 	byName   map[string]*node
@@ -127,6 +128,10 @@ func (n *node) child(seg string) *node {
 	}
 	c := &node{seg: seg}
 	switch {
+	case isIndex(seg):
+		c.index = true
+	case seg == elemSeg:
+		c.wild = sElem
 	case strings.HasPrefix(seg, "["):
 		c.wild = sPattern
 	case strings.HasPrefix(seg, "("):
@@ -260,11 +265,58 @@ func (ev *evaluator) walk(v cue.Value, segs []string) {
 		case cue.RequiredConstraint:
 			n.required = true
 		}
-		if fv.IncompleteKind() == cue.StructKind {
-			ev.walk(fv, sub)
-		}
+		ev.descend(fv, sub)
 	}
 }
+
+// descend walks into the fields of a struct or the elements of a list.
+func (ev *evaluator) descend(v cue.Value, segs []string) {
+	switch v.IncompleteKind() {
+	case cue.StructKind:
+		ev.walk(v, segs)
+	case cue.ListKind:
+		ev.list(v, segs)
+	}
+}
+
+// list records the element type of a list as [int] and its elements as
+// [0], [1], ...: the shape merges them into one [int] entry. A list of
+// scalars is not walked: its value or type says enough.
+func (ev *evaluator) list(v cue.Value, segs []string) {
+	var elems []cue.Value
+	if it, err := v.List(); err == nil {
+		for it.Next() {
+			elems = append(elems, it.Value())
+		}
+	}
+	elem := v.LookupPath(cue.MakePath(cue.AnyIndex))
+	composite := false
+	for _, e := range elems {
+		composite = composite || isComposite(e.IncompleteKind())
+	}
+	if len(elems) == 0 && elem.Exists() {
+		k := elem.IncompleteKind()
+		composite = k != cue.TopKind && isComposite(k)
+	}
+	if !composite {
+		return
+	}
+	if elem.Exists() {
+		sub := extend(segs, elemSeg)
+		n := ev.ix.root.at(sub)
+		describe(n, elem)
+		ev.descend(elem, sub)
+	}
+	for i, e := range elems {
+		sub := extend(segs, fmt.Sprintf("[%d]", i))
+		n := ev.ix.root.at(sub)
+		n.val = e
+		describe(n, e)
+		ev.descend(e, sub)
+	}
+}
+
+func isComposite(k cue.Kind) bool { return k&(cue.StructKind|cue.ListKind) != 0 }
 
 // describe sets the kind, value and type of n from the evaluated value v.
 func describe(n *node, v cue.Value) {
@@ -273,6 +325,7 @@ func describe(n *node, v cue.Value) {
 	if k == cue.StructKind {
 		return
 	}
+	list := k == cue.ListKind
 	val := v
 	d, hasDefault := v.Default()
 	if hasDefault {
@@ -283,7 +336,7 @@ func describe(n *node, v cue.Value) {
 			n.value = s
 		}
 	}
-	if !v.IsConcrete() || hasDefault {
+	if (!v.IsConcrete() || hasDefault) && !list { // a list is described by [int]
 		if t := oneLine(v.Syntax()); t != n.value {
 			n.typ = t
 		}
@@ -507,8 +560,24 @@ func (sh *shaper) shape(n *node, depth int) *shape {
 	// covers them.
 	owner := make([]int, len(n.kids)) // index of the wild kid, or -1
 	members := map[int][]int{}
+	elems := -1 // the [int] kid that the elements of a list merge into
+	for i, c := range n.kids {
+		if c.wild == sElem {
+			elems = i
+		}
+	}
+	var loneElems []int // elements of a list with no element type
 	for i, c := range n.kids {
 		owner[i] = -1
+		if c.index {
+			if elems >= 0 {
+				owner[i] = elems
+				members[elems] = append(members[elems], i)
+			} else {
+				loneElems = append(loneElems, i)
+			}
+			continue
+		}
 		if c.wild != "" || isDef(c.seg) || strings.HasPrefix(c.seg, "_") {
 			continue
 		}
@@ -532,9 +601,18 @@ func (sh *shaper) shape(n *node, depth int) *shape {
 	}
 
 	// Merge similar structs that no pattern covers.
+	firstElem := -1
+	if len(loneElems) > 0 {
+		firstElem = loneElems[0]
+		for _, i := range loneElems {
+			owner[i] = firstElem
+		}
+		members[firstElem] = loneElems
+	}
+
 	var loose []int
 	for i, c := range n.kids {
-		if owner[i] < 0 && c.wild == "" && !isDef(c.seg) && len(kids[i].kids) > 0 {
+		if owner[i] < 0 && c.wild == "" && !c.index && !isDef(c.seg) && len(kids[i].kids) > 0 {
 			loose = append(loose, i)
 		}
 	}
@@ -552,7 +630,13 @@ func (sh *shaper) shape(n *node, depth int) *shape {
 		case n.kids[i].wild != "":
 			m := kids[i].template()
 			for _, j := range members[i] {
-				m.absorb(kids[j], segName(n.kids[j].seg))
+				m.absorb(kids[j], keyName(n.kids[j]))
+			}
+			s.kids = append(s.kids, m)
+		case i == firstElem:
+			m := &shape{seg: elemSeg, is: map[string]int{}}
+			for _, j := range members[i] {
+				m.absorb(kids[j], "")
 			}
 			s.kids = append(s.kids, m)
 		case i == inferred:
@@ -574,11 +658,11 @@ func (sh *shaper) shape(n *node, depth int) *shape {
 // evaluation makes for each team.
 func (sh *shaper) inherit(n *node) {
 	for _, p := range n.kids {
-		if p.wild != sPattern {
-			continue
-		}
 		for _, r := range n.kids {
-			if r.wild == "" && sh.matches(p.seg, r.seg) {
+			switch {
+			case p.wild == sPattern && r.wild == "" && !r.index && sh.matches(p.seg, r.seg):
+				sh.apply(r, p)
+			case p.wild == sElem && r.index:
 				sh.apply(r, p)
 			}
 		}
@@ -602,7 +686,9 @@ func (sh *shaper) apply(r, p *node) {
 			switch {
 			case rk.seg == pk.seg:
 				sh.apply(rk, pk)
-			case pk.wild == sPattern && rk.wild == "" && sh.matches(pk.seg, rk.seg):
+			case pk.wild == sPattern && rk.wild == "" && !rk.index && sh.matches(pk.seg, rk.seg):
+				sh.apply(rk, pk)
+			case pk.wild == sElem && rk.index:
 				sh.apply(rk, pk)
 			}
 		}
@@ -640,6 +726,28 @@ func resolve(kb cue.Value, n *node) {
 	for _, c := range n.kids {
 		resolve(kb, c)
 	}
+}
+
+// keyName returns the name to list in keys for a merged path: none for
+// the elements of a list.
+func keyName(n *node) string {
+	if n.index {
+		return ""
+	}
+	return segName(n.seg)
+}
+
+// isIndex reports whether seg is a list index: [0], [1], ...
+func isIndex(seg string) bool {
+	if len(seg) < 3 || seg[0] != '[' || seg[len(seg)-1] != ']' {
+		return false
+	}
+	for _, r := range seg[1 : len(seg)-1] {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // segName returns the name a segment stands for: "pay-db" for "\"pay-db\"".
@@ -950,7 +1058,11 @@ const (
 	sPattern = "pattern"
 	sDynamic = "dynamic" // label computed by a comprehension: (expr)
 	sLet     = "let"
+	sElem    = "elem" // the elements of a list: [int]
 )
+
+// elemSeg is the segment that stands for all the elements of a list.
+const elemSeg = "[int]"
 
 // site is one declaration of a path.
 type site struct {
@@ -1050,6 +1162,63 @@ func (ix *syntaxIndex) field(path []string, f *ast.Field) {
 	for _, s := range structsOf(f.Value) {
 		ix.decls_(sub, s.Elts)
 	}
+	ix.lists(sub, f.Value)
+}
+
+// lists indexes the list literals of a value at path: [...T] declares the
+// type of all the elements, at [int]; each element declares [0], [1], ...
+func (ix *syntaxIndex) lists(path []string, v ast.Expr) {
+	for _, l := range listsOf(v) {
+		i := 0
+		for _, e := range l.Elts {
+			sub := extend(path, elemSeg)
+			if el, ok := e.(*ast.Ellipsis); ok {
+				if el.Type == nil {
+					continue
+				}
+				e = el.Type
+			} else {
+				sub = extend(path, fmt.Sprintf("[%d]", i))
+				i++
+			}
+			if len(structsOf(e)) == 0 && len(listsOf(e)) == 0 &&
+				len(embedsOf(e)) == 0 && len(disjunctsOf(e)) == 0 {
+				continue // a scalar: the list's value says enough
+			}
+			d := ix.get(sub, sElem)
+			d.sites = append(d.sites, site{ix.loc(e.Pos())})
+			for _, x := range embedsOf(e) {
+				d.is = addUnique(d.is, x)
+			}
+			for _, x := range disjunctsOf(e) {
+				d.oneOf = addUnique(d.oneOf, x)
+			}
+			for _, s := range structsOf(e) {
+				ix.decls_(sub, s.Elts)
+			}
+			ix.lists(sub, e)
+		}
+	}
+}
+
+// listsOf returns the list literals reachable through &, |, defaults and
+// parentheses.
+func listsOf(e ast.Expr) []*ast.ListLit {
+	switch e := e.(type) {
+	case *ast.ListLit:
+		return []*ast.ListLit{e}
+	case *ast.BinaryExpr:
+		if e.Op == token.AND || e.Op == token.OR {
+			return append(listsOf(e.X), listsOf(e.Y)...)
+		}
+	case *ast.ParenExpr:
+		return listsOf(e.X)
+	case *ast.UnaryExpr:
+		if e.Op == token.MUL {
+			return listsOf(e.X)
+		}
+	}
+	return nil
 }
 
 // labelSeg turns a label into a path segment, written as the evaluation
@@ -1240,6 +1409,24 @@ func render(e ast.Expr) string {
 		return "(" + render(e.X) + ")"
 	case *ast.UnaryExpr:
 		return e.Op.String() + render(e.X)
+	case *ast.ListLit:
+		var elts []string
+		for _, x := range e.Elts {
+			elts = append(elts, render(x))
+		}
+		return "[" + strings.Join(elts, ", ") + "]"
+	case *ast.Ellipsis:
+		return "..." + render(e.Type)
+	case *ast.CallExpr:
+		var args []string
+		for _, x := range e.Args {
+			args = append(args, render(x))
+		}
+		return render(e.Fun) + "(" + strings.Join(args, ", ") + ")"
+	case *ast.SelectorExpr:
+		return render(e.X) + "." + render(e.Sel.(ast.Expr))
+	case *ast.IndexExpr:
+		return render(e.X) + "[" + render(e.Index) + "]"
 	}
 	b, err := format.Node(e)
 	if err != nil {

@@ -57,7 +57,8 @@ The `paths` block gives the shape of the KB data, with the parent before
 the children. One entry can stand for many paths. A `[string]` label in an
 entry stands for all the fields at that level that have the same shape.
 A `[=~"..."]` label stands for the fields that match the pattern. A label
-in `( )` stands for the fields that a comprehension makes.
+in `( )` stands for the fields that a comprehension makes. An `[int]` label
+stands for all the elements of a list.
 
 Each entry has some of these fields:
 

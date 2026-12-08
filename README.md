@@ -44,7 +44,9 @@ declare them. These siblings are:
 - the fields of a pattern (`[string]`, `[=~"^a"]`), each under the pattern
   it matches;
 - the fields that a comprehension generates, labeled `(expr)`;
-- sibling structs with mostly the same fields, marked `inferred`.
+- sibling structs with mostly the same fields, marked `inferred`;
+- the elements of a list of structs or lists, labeled `[int]`. A list of
+  scalars keeps its value on one line.
 
 A KB with 500 services in 20 files gives 5 entries under `services`. The
 output starts with its own schema, so `cue vet -c kbindex.cue` checks it.

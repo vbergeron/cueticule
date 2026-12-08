@@ -17,9 +17,10 @@
 package kbindex
 
 // Key is a path of the KB in CUE syntax, as a query term would write it:
-// services.pay."x-legacy".#Def. Two kinds of segments are not plain labels:
-// [string] (or any [pattern]) stands for all the fields at that level that
-// share a shape, and (expr) for the labels that a comprehension computes.
+// services.pay."x-legacy".#Def. Three kinds of segments are not plain
+// labels: [string] (or any [pattern]) stands for all the fields at that
+// level that share a shape, (expr) for the labels that a comprehension
+// computes, and [int] for all the elements of a list.
 #Key: string
 
 // File is a file of the KB, relative to its root.

@@ -108,6 +108,50 @@ func TestIndexShapes(t *testing.T) {
 	)
 }
 
+// The elements of a list merge into one [int] entry.
+func TestIndexLists(t *testing.T) {
+	got := indexText(t, "testdata/shapes")
+	containsAll(t, got,
+		// typed by its element type
+		`"routes.[int]": {kind: "struct", count: 2, is: ["#Route"], files: ["lists.cue"]}`,
+		`usedAt: {"routes.[int]": 2}`,
+		// no element type: the elements still merge, with a field in one only
+		`"admins.[int]": {kind: "struct", count: 2, files: ["lists.cue"]}`,
+		`"admins.[int].oncall": {kind: "bool", count: 1, value: true}`,
+		// a list of lists
+		`"matrix.[int].[int]": {kind: "struct", count: 3, files: ["lists.cue"]}`,
+		// a list of scalars keeps its value
+		`"tags": {kind: "list", value: ["a", "b", "c"]}`,
+		// lists under a pattern merge across its fields
+		`"teams.[string].members.[int]": {kind: "struct", count: 3, files: ["lists.cue"]}`,
+	)
+	if strings.Contains(got, `"tags.[int]"`) {
+		t.Errorf("a list of scalars has an [int] entry:\n%s", got)
+	}
+	if strings.Contains(got, `"routes": {kind: "list", type:`) {
+		t.Errorf("a list has a type string:\n%s", got)
+	}
+}
+
+// render writes a value on one line, with the structs elided at any depth.
+func TestRender(t *testing.T) {
+	for src, want := range map[string]string{
+		`[...{path: string, to: string}]`:   `[...{…}]`,
+		`[{a: 1}, {b: 2}] & [...{a?: int}]`: `[{…}, {…}] & [...{…}]`,
+		`strings.ToUpper(x)`:                `strings.ToUpper(x)`,
+		`#A & {x: 1} | *#B`:                 `#A & {…} | *#B`,
+		`a.b[0]`:                            `a.b[0]`,
+	} {
+		e, err := parser.ParseExpr("test", src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := summarize(e); got != want {
+			t.Errorf("summarize(%s) = %q, want %q", src, got, want)
+		}
+	}
+}
+
 // disjunctsOf finds the definitions of a disjunction in its usual forms.
 func TestDisjunctsOf(t *testing.T) {
 	for src, want := range map[string]string{
