@@ -69,7 +69,8 @@ Each entry has some of these fields:
 | `value` | The final value, if it is concrete, short and the same for all the paths. |
 | `examples` | Some of the values, if they are not all the same. |
 | `type` | The constraint, if it gives more data than `value`. Example: a default. |
-| `is` | The definitions that the paths are declared as, with the number of paths for each. |
+| `is` | The definitions that the paths are declared as, with the number of paths for each. For a disjunction, the definitions that the value agrees with. |
+| `oneOf` | The definitions of a disjunction, for example `#App \| #Job`. The path can be one of these types. |
 | `optional`, `required` | The constraint on the field. |
 | `inferred` | The paths are merged because they look the same. The KB has no pattern for them. |
 | `files` | The files that declare the paths. Only a struct has this field. |

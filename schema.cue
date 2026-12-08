@@ -78,8 +78,12 @@ paths: [#Key]: #Path
 	// "string | *\"a\"" for a default, "int & >=1" for an open value.
 	type?: string
 	// is lists the definitions the path is declared as. For merged paths,
-	// it maps each definition to the number of paths declared as it.
+	// it maps each definition to the number of paths declared as it. For a
+	// disjunction, it gives the definitions of oneOf that the value fits.
 	is?: [...#Key] | {[#Key]: int}
+	// oneOf lists the definitions of a disjunction the path is declared
+	// as (#A | #B): the types it may have.
+	oneOf?: [...#Key]
 	optional?: true
 	required?: true
 	// inferred marks paths merged because they look the same, not because

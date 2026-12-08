@@ -107,6 +107,8 @@ type node struct {
 	value    string // final value as CUE, when concrete and short
 	typ      string // constraint, when it says more than value
 	is       []string
+	oneOf    []string  // definitions of a disjunction it is declared as
+	val      cue.Value // evaluated value, when the KB evaluates
 	files    []string
 	optional bool
 	required bool
@@ -186,6 +188,7 @@ func buildIndex(kf *kbFiles, maxDepth int) *index {
 	}
 
 	ctx := cuecontext.New()
+	var kb cue.Value
 	if len(kf.parseErrs) == 0 {
 		v, err := kf.eval(ctx)
 		if err != nil {
@@ -193,11 +196,15 @@ func buildIndex(kf *kbFiles, maxDepth int) *index {
 		} else {
 			ev := &evaluator{ix: ix}
 			ev.walk(v, nil)
+			kb = v
 		}
 	}
 	ix.merge(sx)
 	sh := &shaper{ctx: ctx}
 	sh.inherit(ix.root)
+	if kb.Exists() {
+		resolve(kb, ix.root)
+	}
 	ix.shape = sh.shape(ix.root, 0)
 	return ix
 }
@@ -245,6 +252,7 @@ func (ev *evaluator) walk(v cue.Value, segs []string) {
 			continue
 		}
 		n := ev.ix.root.at(sub)
+		n.val = fv
 		describe(n, fv)
 		switch sel.ConstraintType() {
 		case cue.OptionalConstraint:
@@ -401,6 +409,9 @@ func (ix *index) merge(sx *syntaxIndex) {
 		for _, d := range dc.is {
 			n.is = addUnique(n.is, d)
 		}
+		for _, d := range dc.oneOf {
+			n.oneOf = addUnique(n.oneOf, d)
+		}
 		n.optional = n.optional || dc.optional
 		n.required = n.required || dc.required
 	}
@@ -458,6 +469,7 @@ type shape struct {
 	mixedTyp bool // the paths have different types
 	is       map[string]int
 	isOrder  []string
+	oneOf    []string
 	files    []string
 	keys     []string // names of the merged paths, up to maxKeys
 	optional bool
@@ -484,6 +496,7 @@ func (sh *shaper) shape(n *node, depth int) *shape {
 	for _, d := range n.is {
 		s.addIs(d, 1)
 	}
+	s.oneOf = append([]string(nil), n.oneOf...)
 
 	kids := make([]*shape, len(n.kids))
 	for i, c := range n.kids {
@@ -581,6 +594,9 @@ func (sh *shaper) apply(r, p *node) {
 	for _, d := range p.is {
 		r.is = addUnique(r.is, d)
 	}
+	for _, d := range p.oneOf {
+		r.oneOf = addUnique(r.oneOf, d)
+	}
 	for _, pk := range p.kids {
 		for _, rk := range r.kids {
 			switch {
@@ -590,6 +606,39 @@ func (sh *shaper) apply(r, p *node) {
 				sh.apply(rk, pk)
 			}
 		}
+	}
+}
+
+// resolve adds to is the definitions of a disjunction that each path's
+// value is: those that unify with the value without a conflict. If
+// several do, because the value is still open, the ones that make it
+// complete are kept, if any.
+func resolve(kb cue.Value, n *node) {
+	if len(n.oneOf) > 0 && n.wild == "" && n.val.Exists() {
+		var fits, complete []string
+		for _, d := range n.oneOf {
+			dv := kb.LookupPath(cue.ParsePath(d))
+			if !dv.Exists() {
+				continue
+			}
+			u := dv.Unify(n.val)
+			if u.Err() != nil || u.Validate() != nil {
+				continue
+			}
+			fits = append(fits, d)
+			if u.Validate(cue.Concrete(true)) == nil {
+				complete = append(complete, d)
+			}
+		}
+		if len(fits) > 1 && len(complete) > 0 {
+			fits = complete
+		}
+		for _, d := range fits {
+			n.is = addUnique(n.is, d)
+		}
+	}
+	for _, c := range n.kids {
+		resolve(kb, c)
 	}
 }
 
@@ -634,6 +683,7 @@ func similar(kids []*shape, idx []int) bool {
 func (s *shape) template() *shape {
 	t := &shape{seg: s.seg, kinds: s.kinds, typ: s.typ, mixedTyp: s.mixedTyp,
 		files: append([]string(nil), s.files...), is: map[string]int{},
+		oneOf:    append([]string(nil), s.oneOf...),
 		optional: s.optional, required: s.required, inferred: s.inferred}
 	for _, c := range s.kids {
 		t.kids = append(t.kids, c.template())
@@ -679,6 +729,9 @@ func (s *shape) merge(o *shape) {
 		if len(s.keys) < maxKeys {
 			s.keys = addUnique(s.keys, k)
 		}
+	}
+	for _, d := range o.oneOf {
+		s.oneOf = addUnique(s.oneOf, d)
 	}
 	s.optional = s.optional || o.optional
 	s.required = s.required || o.required
@@ -843,6 +896,9 @@ func (s *shape) fields(count bool) []string {
 			parts = append(parts, "is: {"+strings.Join(is, ", ")+"}")
 		}
 	}
+	if len(s.oneOf) > 0 {
+		parts = append(parts, "oneOf: "+list(s.oneOf))
+	}
 	if s.optional {
 		parts = append(parts, "optional: true")
 	}
@@ -907,6 +963,7 @@ type decl struct {
 	kind     string
 	sites    []site
 	is       []string // definitions the declared value is unified with
+	oneOf    []string // definitions of a disjunction the value is one of
 	optional bool
 	required bool
 }
@@ -978,9 +1035,10 @@ func (ix *syntaxIndex) field(path []string, f *ast.Field) {
 
 	d.sites = append(d.sites, site{ix.loc(f.Pos())})
 	for _, e := range embedsOf(f.Value) {
-		if !contains(d.is, e) {
-			d.is = append(d.is, e)
-		}
+		d.is = addUnique(d.is, e)
+	}
+	for _, e := range disjunctsOf(f.Value) {
+		d.oneOf = addUnique(d.oneOf, e)
 	}
 	switch f.Constraint {
 	case token.OPTION:
@@ -1064,6 +1122,50 @@ func embedsOf(v ast.Expr) []string {
 		}
 		if s := refName(e); s != "" {
 			out = append(out, s)
+		}
+	}
+	walk(v)
+	return out
+}
+
+// disjunctsOf lists the definitions of the disjunctions a value is unified
+// with: #A | #B, *#A | #B, (#A | #B) & {...} and #A & {...} | #B all give
+// #A and #B.
+func disjunctsOf(v ast.Expr) []string {
+	var out []string
+	var branches func(e ast.Expr)
+	branches = func(e ast.Expr) {
+		switch e := e.(type) {
+		case *ast.BinaryExpr:
+			if e.Op == token.OR {
+				branches(e.X)
+				branches(e.Y)
+				return
+			}
+		case *ast.ParenExpr:
+			branches(e.X)
+			return
+		case *ast.UnaryExpr:
+			if e.Op == token.MUL { // the default branch
+				branches(e.X)
+				return
+			}
+		}
+		out = append(out, embedsOf(e)...)
+	}
+	var walk func(e ast.Expr)
+	walk = func(e ast.Expr) {
+		switch e := e.(type) {
+		case *ast.BinaryExpr:
+			switch e.Op {
+			case token.AND:
+				walk(e.X)
+				walk(e.Y)
+			case token.OR:
+				branches(e)
+			}
+		case *ast.ParenExpr:
+			walk(e.X)
 		}
 	}
 	walk(v)

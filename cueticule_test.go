@@ -10,6 +10,7 @@ import (
 	"cuelang.org/go/cue"
 	"cuelang.org/go/cue/cuecontext"
 	"cuelang.org/go/cue/errors"
+	"cuelang.org/go/cue/parser"
 )
 
 const kbDir = "testdata/kb"
@@ -90,7 +91,7 @@ func TestIndexShapes(t *testing.T) {
 	containsAll(t, got,
 		// a type given through a pattern applies to each of its fields
 		`"apps.[string]": {kind: "struct", count: 2, keys: ["web", "api"], is: ["#App"], files: ["shapes.cue"]}`,
-		`usedAt: {"apps.[string]": 2}`,
+		`usedAt: {"apps.[string]": 2, "workers.[string]": 1}`,
 		// each field goes to the pattern that its name matches
 		`"x.[=~\"^a\"]": {kind: "struct", keys: ["alpha"]`,
 		`"x.[=~\"^b\"]": {kind: "struct", keys: ["beta"]`,
@@ -99,8 +100,34 @@ func TestIndexShapes(t *testing.T) {
 		`"envs.[string].backup": {kind: "bool", count: 1, value: true`,
 		// different structs stay apart
 		`"config.db.host": {kind: "string", value: "db.local"`,
+		// a disjunction of definitions: each path is the type its value fits
+		`"task": {kind: "struct", is: ["#Job"], oneOf: ["#App", "#Job"], files: ["shapes.cue"]}`,
+		`"workers.[string]": {kind: "struct", count: 3, keys: ["front", "backup", "report"], is: {"#Job": 2, "#App": 1}, oneOf: ["#App", "#Job"], files: ["shapes.cue"]}`,
+		`"#Job": {files: ["shapes.cue"], fields: {"name": "string", "schedule": "string"}, usedAt: {"task": 1, "workers.[string]": 2}}`,
 		`"config.cache.ttlSeconds": {kind: "int", value: 60`,
 	)
+}
+
+// disjunctsOf finds the definitions of a disjunction in its usual forms.
+func TestDisjunctsOf(t *testing.T) {
+	for src, want := range map[string]string{
+		`#A | #B`:              "#A #B",
+		`*#A | #B`:             "#A #B",
+		`(#A | #B) & {x: 1}`:   "#A #B",
+		`#A & {x: 1} | #B`:     "#A #B",
+		`#A | #B | pkg.#C`:     "#A #B pkg.#C",
+		`#A & {x: 1}`:          "",
+		`{a: #A | #B}`:         "",
+		`string | *"platform"`: "",
+	} {
+		e, err := parser.ParseExpr("test", src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Join(disjunctsOf(e), " "); got != want {
+			t.Errorf("disjunctsOf(%s) = %q, want %q", src, got, want)
+		}
+	}
 }
 
 // The same KB gives the same index, byte for byte.

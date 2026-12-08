@@ -22,3 +22,15 @@ envs: prod: {region: "us", size: 5, backup: true}
 config: db: {host: "db.local", port: 5432}
 config: cache: {ttlSeconds: 60}
 config: queue: {url: "amqp://q", durable: true, retries: 3}
+
+#Job: {name: string, schedule: string}
+
+// A disjunction of definitions: each path is the type its value fits.
+task: #App | #Job
+task: {name: "nightly", schedule: "0 2 * * *"}
+
+// A disjunction through a pattern.
+workers: [N=string]: (#App | #Job) & {name: N}
+workers: front: port: 8080
+workers: backup: schedule: "@daily"
+workers: report: schedule: "@weekly"
