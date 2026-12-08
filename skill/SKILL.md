@@ -33,6 +33,9 @@ the final values and checks values against the KB.
    cueticule index -o /tmp/kbindex.cue ./kb
    ```
 
+   Without a folder, the tool uses the current folder. Without `-o`, it
+   writes the index to stdout.
+
 2. If the tool cannot choose the package, add `-pkg <name>`.
 3. If the KB uses build tags, give each tag with `-t`, as with the `cue`
    command: `-t prod` or `-t env=prod`. Give the same tags to `query`.
@@ -134,6 +137,9 @@ Grep for the last label.
    cueticule query ./kb '<term>'
    ```
 
+   If the current folder is the KB, you can omit the folder:
+   `cueticule query '<term>'`.
+
 3. If the term is long, write it in a file and use `-f <file>`. To read the
    term from stdin, use `-f -`.
 4. Examine the exit code:
@@ -234,6 +240,26 @@ The index is also a CUE file. Query it to find paths and types.
 
 NOTE: With a pattern, the result shows only the paths that have the field
 that you ask for.
+
+## Defaults
+
+All the options are optional. Use them only when the defaults are wrong.
+
+| Option | Default |
+| --- | --- |
+| folder or file | The current folder. |
+| `-pkg` | The package with files at the top of the folder, or the only package. |
+| `-t` | No build tags. |
+| `-merge` | Off. Each folder is one instance. |
+| `-depth` (index) | `0`: all the paths. |
+| `-o` (index) | stdout. |
+| `-cuepkg` (index) | `kbindex`. |
+| `-select` (query) | Off. The term is unified with the KB. |
+| `-in` (query) | The instances that have the paths of the term. If no instance has them, all the instances. |
+| `-f` (query) | None. The term is the last argument. |
+
+CAUTION: `cueticule query ./kb` without a term is an error (exit code 2).
+To query the current folder, give only the term.
 
 ## Limits
 

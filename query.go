@@ -35,22 +35,28 @@ import (
 
 func runQuery(args []string) int {
 	fs := flag.NewFlagSet("query", flag.ExitOnError)
-	pkg := fs.String("pkg", "", "package to query (default: the only package found)")
-	termFile := fs.String("f", "", "read the term from this file (- for stdin) instead of the command line")
-	sel := fs.Bool("select", false, "filter: keep the fields that match a [pattern] of the term, and check types without closedness")
-	in := fs.String("in", "", "query this instance (a folder of the KB, as in the index), or all of them with all")
+	pkg := fs.String("pkg", "", "package to query (default: the package with files at the top of the folder, or the only package found)")
+	termFile := fs.String("f", "", "read the term from this file (- for stdin) instead of the command line (default: the term argument)")
+	sel := fs.Bool("select", false, "filter: keep the fields that match a [pattern] of the term, and check types without closedness (default: false, unify the term with the KB)")
+	in := fs.String("in", "", "query this instance (a folder of the KB, as in the index), or all of them with all (default: the instances that have the paths of the term, else all)")
 	merge := fs.Bool("merge", false, mergeUsage)
 	var tags tagFlags
 	fs.Var(&tags, "t", tagUsage)
 	fs.Usage = func() {
-		fmt.Fprintf(os.Stderr, "usage: cueticule query [-select] [-in instance] [-pkg name] [-t tag]... [-merge] [-f termfile] <dir|file> [term]\n")
+		fmt.Fprintf(os.Stderr, "usage: cueticule query [-select] [-in instance] [-pkg name] [-t tag]... [-merge] [-f termfile] [dir|file] [term]\n\nThe KB is the current folder by default: with one argument, it is the term,\nor the KB with -f.\n\n")
 		fs.PrintDefaults()
 	}
 	fs.Parse(args)
 
+	// The KB defaults to the current folder: the term is the last argument,
+	// unless -f gives it.
+	root := "."
 	var src string
 	switch {
-	case *termFile != "" && fs.NArg() == 1:
+	case *termFile != "" && fs.NArg() <= 1:
+		if fs.NArg() == 1 {
+			root = fs.Arg(0)
+		}
 		var b []byte
 		var err error
 		if *termFile == "-" {
@@ -62,8 +68,15 @@ func runQuery(args []string) int {
 			return fail(err)
 		}
 		src = string(b)
+	case *termFile == "" && fs.NArg() == 1:
+		if isKBPath(fs.Arg(0)) {
+			fmt.Fprintf(os.Stderr, "cueticule: missing term after %s\n", fs.Arg(0))
+			fs.Usage()
+			return 2
+		}
+		src = fs.Arg(0)
 	case *termFile == "" && fs.NArg() == 2:
-		src = fs.Arg(1)
+		root, src = fs.Arg(0), fs.Arg(1)
 	default:
 		fs.Usage()
 		return 2
@@ -73,10 +86,17 @@ func runQuery(args []string) int {
 	if *sel {
 		run = selectQuery
 	}
-	out, code, msg := run(fs.Arg(0), kbOpts{pkg: *pkg, tags: tags, merge: *merge}, *in, src)
+	out, code, msg := run(root, kbOpts{pkg: *pkg, tags: tags, merge: *merge}, *in, src)
 	fmt.Fprint(os.Stderr, msg)
 	fmt.Print(out)
 	return code
+}
+
+// isKBPath tells whether arg names a folder or a .cue file, rather than a
+// term: "query ./kb" lacks its term.
+func isKBPath(arg string) bool {
+	fi, err := os.Stat(arg)
+	return err == nil && (fi.IsDir() || strings.HasSuffix(arg, ".cue"))
 }
 
 // query unifies the term src with the KB at root. It returns the projected

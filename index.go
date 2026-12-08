@@ -49,24 +49,29 @@ const (
 
 func runIndex(args []string) int {
 	fs := flag.NewFlagSet("index", flag.ExitOnError)
-	pkg := fs.String("pkg", "", "package to index (default: the only package found)")
+	pkg := fs.String("pkg", "", "package to index (default: the package with files at the top of the folder, or the only package found)")
 	out := fs.String("o", "", "output file (default: stdout)")
 	cuePkg := fs.String("cuepkg", "kbindex", "package name of the generated CUE file")
-	depth := fs.Int("depth", 0, "only list paths up to this many labels (0: no limit)")
+	depth := fs.Int("depth", 0, "only list paths up to this many labels (default: 0, no limit)")
 	merge := fs.Bool("merge", false, mergeUsage)
 	var tags tagFlags
 	fs.Var(&tags, "t", tagUsage)
 	fs.Usage = func() {
-		fmt.Fprintf(os.Stderr, "usage: cueticule index [-pkg name] [-t tag]... [-merge] [-cuepkg name] [-depth n] [-o file] <dir|file>\n")
+		fmt.Fprintf(os.Stderr, "usage: cueticule index [-pkg name] [-t tag]... [-merge] [-cuepkg name] [-depth n] [-o file] [dir|file]\n\nThe KB is the current folder by default.\n\n")
 		fs.PrintDefaults()
 	}
 	fs.Parse(args)
-	if fs.NArg() != 1 {
+	root := "."
+	switch fs.NArg() {
+	case 0:
+	case 1:
+		root = fs.Arg(0)
+	default:
 		fs.Usage()
 		return 2
 	}
 
-	kf, err := loadKB(fs.Arg(0), kbOpts{pkg: *pkg, tags: tags, merge: *merge})
+	kf, err := loadKB(root, kbOpts{pkg: *pkg, tags: tags, merge: *merge})
 	if err != nil {
 		return fail(err)
 	}
