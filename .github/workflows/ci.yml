@@ -52,4 +52,5 @@ jobs:
         run: |
           "$RUNNER_TEMP/cueticule" query testdata/kb 'services: pay: db: replicas: _'
           "$RUNNER_TEMP/cueticule" query "$RUNNER_TEMP/kbindex.cue" 'defs: "#ReplicatedDB": embeds: _'
+          "$RUNNER_TEMP/cueticule" query -select testdata/kb 'services: [string]: [string]: #Stateful'
           "$RUNNER_TEMP/cueticule" guide | grep "^name: cueticule" > /dev/null

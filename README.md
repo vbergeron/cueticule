@@ -98,7 +98,7 @@ index lists in `excluded` the files that a build attribute removes.
 ## query
 
 ```sh
-cueticule query [-pkg name] [-t tag]... [-f termfile|-] <dir|file> [term]
+cueticule query [-select] [-pkg name] [-t tag]... [-f termfile|-] <dir|file> [term]
 ```
 
 The term is ordinary CUE, unified with the whole KB:
@@ -111,7 +111,9 @@ The term is ordinary CUE, unified with the whole KB:
 - A pattern matches several fields at one level: `[string]` matches all of
   them, and `[=~"-db$"]` matches those whose name matches.
 - The term can use the KB's own definitions.
-- Paths the KB does not declare are marked `// not in KB`.
+- Paths the KB does not declare are marked `// not in KB`, or
+  `// not in KB; a pattern of the KB allows it` when a pattern of the KB
+  such as `[Name=string]: {...}` matches their label.
 
 ```console
 $ cueticule query testdata/kb 'services: pay: [string]: replicas: _'
@@ -126,6 +128,36 @@ services.pay.db.replicas: conflicting values 1 and 3:
     testdata/kb/svc/pay.cue:4:12
 ```
 
+### Select mode
+
+With `-select`, the term is a filter, not a constraint on the whole KB:
+
+- A pattern keeps the fields whose value matches, and drops the others. A
+  plain query would fail on the first field that conflicts.
+- A definition is an open type: `x: #Stateful` matches a value with all the
+  fields of `#Stateful` that satisfies them, even with more fields. A plain
+  query fails on the extra fields, because definitions are closed.
+- A regular field must exist and match. If nothing matches, the exit code
+  is 1.
+
+```console
+$ cueticule query -select testdata/kb 'services: [string]: [string]: replicas: >2'
+services: pay: db: replicas: 3
+
+$ cueticule query -select testdata/kb 'services: [string]: [string]: #Stateful'
+services: pay: db: {
+	name:     "db"
+	port:     5432
+	replicas: 3
+	volume:   "pay-data"
+}
+```
+
+The match is structural: `db` also matches `#WebApp`, because it has a
+`port` and two replicas.
+
+### Query the index
+
 Querying the index searches the structure of the KB. Pass the index file:
 
 ```console
@@ -137,13 +169,22 @@ paths: "services.[string].[string]": is: {
 	"#ReplicatedDB": 1
 	"#WebApp":       1
 }
+
+$ cueticule query -select kbindex.cue 'paths: [string]: kind: "int"'
+paths: {
+	"services.[string].[string].port": kind: "int"
+	"services.[string].[string].replicas": kind: "int"
+}
 ```
 
 ## Limitations
 
 - All `.cue` files of the package under the folder form one instance, also
   those in subfolders. CUE itself builds one instance per folder.
-- Definitions are closed, so a term like `x: #Stateless` fails on a value that
-  is a more specific `#Stateless` with extra fields. Unification answers "is it
-  exactly compatible?" and not "is it a subtype?". The index's `usedAt`
-  answers the second question for declared types.
+- Without `-select`, definitions are closed, so a term like `x: #Stateless`
+  fails on a value that is a more specific `#Stateless` with extra fields.
+  Use `-select` for a structural check, or the index's `usedAt` for the
+  declared types.
+- In select mode, the term is read as syntax: a struct of plain fields is
+  navigated, and any other expression is compared with the value. Aliases
+  and comprehensions in the term are compared as a whole.

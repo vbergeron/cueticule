@@ -384,8 +384,12 @@ func TestQuery(t *testing.T) {
 		want: []string{`"pay-db": target:`, `"db"`},
 	}, {
 		name: "path absent from KB is marked",
+		term: `nope: _`,
+		want: []string{"nope: _ // not in KB\n"},
+	}, {
+		name: "path that a pattern of the KB allows is marked",
 		term: `services: pay: cache: _`,
-		want: []string{"// not in KB"},
+		want: []string{"// not in KB; a pattern of the KB allows it"},
 	}, {
 		name: "optional field counts as present",
 		term: `team: _`,
@@ -419,6 +423,85 @@ func TestQuery(t *testing.T) {
 			t.Errorf("pay-web matched =~\"-db$\":\n%s", out)
 		}
 	})
+}
+
+func TestSelectQuery(t *testing.T) {
+	tests := []struct {
+		name string
+		term string
+		code int
+		want []string // substrings of stdout (code 0) or stderr (otherwise)
+		not  []string // substrings that stdout must not have
+	}{{
+		name: "pattern filters by value",
+		term: `services: [string]: [string]: port: 5432`,
+		want: []string{"services: pay: db: port: 5432"},
+		not:  []string{"web"},
+	}, {
+		name: "definition is an open type",
+		term: `services: [string]: [string]: #Stateless`,
+		want: []string{"db: {", "web: {", `volume:   "pay-data"`},
+	}, {
+		name: "a missing field of the type does not match",
+		term: `services: [string]: [string]: #Stateful`,
+		want: []string{"services: pay: db: {"},
+		not:  []string{"web"},
+	}, {
+		name: "regular fields must match",
+		term: `services: pay: db: replicas: >5`,
+		code: 1,
+		want: []string{"no part of the KB matches"},
+	}, {
+		name: "missing path",
+		term: `services: nope: _`,
+		code: 1,
+	}, {
+		name: "nested pattern keeps entries with a match",
+		term: `services: [string]: [string]: replicas: 2`,
+		want: []string{"services: pay: web: replicas: 2"},
+		not:  []string{"db"},
+	}, {
+		name: "unknown reference",
+		term: `services: [string]: [string]: #Nope`,
+		code: 2,
+		want: []string{`"#Nope" not found`},
+	}, {
+		name: "bad term",
+		term: `services: (`,
+		code: 2,
+	}}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			out, code, msg := selectQuery(kbDir, "", nil, tt.term)
+			if code != tt.code {
+				t.Fatalf("exit %d, want %d\nstdout: %s\nstderr: %s", code, tt.code, out, msg)
+			}
+			got := out
+			if code != 0 {
+				got = msg
+			}
+			containsAll(t, got, tt.want...)
+			for _, n := range tt.not {
+				if strings.Contains(out, n) {
+					t.Errorf("stdout has %q:\n%s", n, out)
+				}
+			}
+		})
+	}
+
+	// On the index: list the entries of one kind.
+	file := filepath.Join(t.TempDir(), "kbindex.cue")
+	if err := os.WriteFile(file, []byte(indexText(t, kbDir)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, code, msg := selectQuery(file, "", nil, `paths: [string]: kind: "int"`)
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, msg)
+	}
+	containsAll(t, out, `"services.[string].[string].port": kind: "int"`)
+	if strings.Contains(out, `"struct"`) {
+		t.Errorf("struct entries are selected:\n%s", out)
+	}
 }
 
 // query refuses a KB with a syntax error instead of evaluating part of it.

@@ -29,6 +29,7 @@ import (
 	"cuelang.org/go/cue/cuecontext"
 	"cuelang.org/go/cue/errors"
 	"cuelang.org/go/cue/format"
+	"cuelang.org/go/cue/parser"
 	"cuelang.org/go/cue/token"
 )
 
@@ -36,10 +37,11 @@ func runQuery(args []string) int {
 	fs := flag.NewFlagSet("query", flag.ExitOnError)
 	pkg := fs.String("pkg", "", "package to query (default: the only package found)")
 	termFile := fs.String("f", "", "read the term from this file (- for stdin) instead of the command line")
+	sel := fs.Bool("select", false, "filter: keep the fields that match a [pattern] of the term, and check types without closedness")
 	var tags tagFlags
 	fs.Var(&tags, "t", tagUsage)
 	fs.Usage = func() {
-		fmt.Fprintf(os.Stderr, "usage: cueticule query [-pkg name] [-t tag]... [-f termfile] <dir|file> [term]\n")
+		fmt.Fprintf(os.Stderr, "usage: cueticule query [-select] [-pkg name] [-t tag]... [-f termfile] <dir|file> [term]\n")
 		fs.PrintDefaults()
 	}
 	fs.Parse(args)
@@ -65,7 +67,11 @@ func runQuery(args []string) int {
 		return 2
 	}
 
-	out, code, msg := query(fs.Arg(0), *pkg, tags, src)
+	run := query
+	if *sel {
+		run = selectQuery
+	}
+	out, code, msg := run(fs.Arg(0), *pkg, tags, src)
 	fmt.Fprint(os.Stderr, msg)
 	fmt.Print(out)
 	return code
@@ -75,17 +81,10 @@ func runQuery(args []string) int {
 // result, the exit code (0 ok, 1 conflict or broken KB, 2 bad term), and an
 // error message for stderr.
 func query(root, pkg string, tags []string, src string) (out string, code int, msg string) {
-	kf, err := loadKB(root, pkg, tags)
-	if err != nil {
-		return "", 1, "cueticule: " + err.Error() + "\n"
-	}
-	if len(kf.parseErrs) > 0 {
-		return "", 1, "cueticule: the KB does not parse:\n" + strings.Join(kf.parseErrs, "\n") + "\n"
-	}
 	ctx := cuecontext.New()
-	kb, err := kf.eval(ctx)
-	if err != nil {
-		return "", 1, "cueticule: the KB itself does not evaluate:\n" + errors.Details(err, nil)
+	kb, msg := evalKB(ctx, root, pkg, tags)
+	if msg != "" {
+		return "", 1, msg
 	}
 
 	// The term is compiled in the scope of the KB, so it can use the KB's
@@ -113,6 +112,261 @@ func query(root, pkg string, tags []string, src string) (out string, code int, m
 		return "", 0, "cueticule: no field of the KB matches the term\n"
 	}
 	return string(b), 0, ""
+}
+
+// evalKB loads and evaluates the KB. It returns a message for stderr if
+// the KB does not parse or evaluate.
+func evalKB(ctx *cue.Context, root, pkg string, tags []string) (cue.Value, string) {
+	kf, err := loadKB(root, pkg, tags)
+	if err != nil {
+		return cue.Value{}, "cueticule: " + err.Error() + "\n"
+	}
+	if len(kf.parseErrs) > 0 {
+		return cue.Value{}, "cueticule: the KB does not parse:\n" + strings.Join(kf.parseErrs, "\n") + "\n"
+	}
+	kb, err := kf.eval(ctx)
+	if err != nil {
+		return cue.Value{}, "cueticule: the KB itself does not evaluate:\n" + errors.Details(err, nil)
+	}
+	return kb, ""
+}
+
+// ---------------------------------------------------------------------------
+// Select mode
+
+// selectQuery matches the term src against the KB at root, as a filter.
+// The term is read as syntax, not unified with the whole KB:
+//
+//   - a field a: T moves to the field a of the KB, which must exist;
+//   - a pattern [P]: T keeps the fields of the KB whose label matches P and
+//     whose value matches T, and drops the others;
+//   - any other expression is a leaf: the value of the KB must unify with
+//     it. A definition such as #Stateless is checked as an open type: the
+//     value can have more fields.
+//
+// An entry kept by a pattern must match all of its fields, and each of its
+// own patterns must keep at least one field. The exit code is 0 if the term
+// matches, 1 if not or if the KB is broken, and 2 if the term is not valid.
+func selectQuery(root, pkg string, tags []string, src string) (out string, code int, msg string) {
+	expr, err := parser.ParseExpr("query", src)
+	if err != nil {
+		// A term written as a file body: a: 1\nb: 2.
+		f, ferr := parser.ParseFile("query", src)
+		if ferr != nil {
+			return "", 2, errors.Details(err, nil)
+		}
+		expr = &ast.StructLit{Elts: f.Decls}
+	}
+	ctx := cuecontext.New()
+	kb, msg := evalKB(ctx, root, pkg, tags)
+	if msg != "" {
+		return "", 1, msg
+	}
+	s := &selector{kb: kb}
+	res, ok := s.match(expr, kb, cue.Path{})
+	if s.err != nil {
+		return "", 2, errors.Details(s.err, nil)
+	}
+	if !ok {
+		return "", 1, "cueticule: no part of the KB matches the term\n"
+	}
+	var node ast.Node = res
+	if st, isStruct := res.(*ast.StructLit); isStruct {
+		node = &ast.File{Decls: st.Elts}
+	}
+	b, err := format.Node(node, format.Simplify())
+	if err != nil {
+		return "", 1, "cueticule: " + err.Error() + "\n"
+	}
+	return string(b), 0, ""
+}
+
+type selector struct {
+	kb  cue.Value
+	err error // the first error in the term, such as an unknown reference
+}
+
+// match matches the term expression x against v, the value of the KB at
+// path. It returns the projected result and whether v matches.
+func (s *selector) match(x ast.Expr, v cue.Value, path cue.Path) (ast.Expr, bool) {
+	fields, ok := navigable(x)
+	if !ok {
+		return s.leaf(x, v)
+	}
+	var elts []any
+	for _, f := range fields {
+		if l, isPattern := f.Label.(*ast.ListLit); isPattern {
+			kept, ok := s.pattern(l, f.Value, v, path)
+			if !ok {
+				return nil, false
+			}
+			elts = append(elts, kept...)
+			continue
+		}
+		sel, err := selectorOf(f.Label)
+		if err != nil {
+			s.fail(err)
+			return nil, false
+		}
+		sub := v.LookupPath(cue.MakePath(sel))
+		if !sub.Exists() {
+			return nil, false
+		}
+		res, ok := s.match(f.Value, sub, cue.MakePath(append(path.Selectors(), sel)...))
+		if !ok {
+			return nil, false
+		}
+		elts = append(elts, newField(sel, res))
+	}
+	return ast.NewStruct(elts...), true
+}
+
+// pattern keeps the fields of v whose label matches l and whose value
+// matches x. It reports false if no field is kept.
+func (s *selector) pattern(l *ast.ListLit, x ast.Expr, v cue.Value, path cue.Path) ([]any, bool) {
+	if len(l.Elts) != 1 {
+		s.fail(fmt.Errorf("query: a pattern has one expression: [string]"))
+		return nil, false
+	}
+	p := s.compile(l.Elts[0])
+	if !p.Exists() {
+		return nil, false
+	}
+	it, err := v.Fields()
+	if err != nil {
+		return nil, false
+	}
+	var kept []any
+	for it.Next() {
+		sel := it.Selector()
+		if p.Unify(p.Context().Encode(sel.Unquoted())).Err() != nil {
+			continue
+		}
+		if res, ok := s.match(x, it.Value(), cue.MakePath(append(path.Selectors(), sel)...)); ok {
+			kept = append(kept, newField(sel, res))
+		}
+	}
+	return kept, len(kept) > 0
+}
+
+// leaf checks that v unifies with the expression x, compiled in the scope
+// of the KB. Closedness is not checked: x: #A matches a value that has all
+// the fields of #A and more.
+func (s *selector) leaf(x ast.Expr, v cue.Value) (ast.Expr, bool) {
+	t := s.compile(x)
+	if !t.Exists() {
+		return nil, false
+	}
+	if !hasFields(t, v) {
+		return nil, false
+	}
+	u := v.Unify(t)
+	err := u.Validate()
+	if err != nil && !onlyClosedness(err) {
+		return nil, false
+	}
+	if err != nil {
+		u = v // an open match: show the value of the KB
+	}
+	return toExpr(u.Syntax(cue.Final(), cue.Docs(false), cue.Definitions(true))), true
+}
+
+func (s *selector) compile(x ast.Expr) cue.Value {
+	v := s.kb.Context().BuildExpr(x, cue.Scope(s.kb), cue.InferBuiltins(true))
+	if err := v.Err(); err != nil {
+		s.fail(err)
+		return cue.Value{}
+	}
+	return v
+}
+
+func (s *selector) fail(err error) {
+	if s.err == nil {
+		s.err = err
+	}
+}
+
+// navigable returns the fields of x if x is a struct of plain fields: those
+// the selector moves through. Any other expression is a leaf.
+func navigable(x ast.Expr) ([]*ast.Field, bool) {
+	st, ok := x.(*ast.StructLit)
+	if !ok || len(st.Elts) == 0 {
+		return nil, false
+	}
+	var fields []*ast.Field
+	for _, d := range st.Elts {
+		f, ok := d.(*ast.Field)
+		if !ok || f.Constraint != token.ILLEGAL {
+			return nil, false
+		}
+		switch l := f.Label.(type) {
+		case *ast.Ident, *ast.BasicLit:
+		case *ast.ListLit:
+			if len(l.Elts) == 1 {
+				if _, alias := l.Elts[0].(*ast.Alias); alias {
+					return nil, false
+				}
+			}
+		default:
+			return nil, false
+		}
+		fields = append(fields, f)
+	}
+	return fields, true
+}
+
+// selectorOf turns a field label of the term into a selector.
+func selectorOf(l ast.Label) (cue.Selector, error) {
+	switch l := l.(type) {
+	case *ast.Ident:
+		p := cue.ParsePath(l.Name)
+		if err := p.Err(); err != nil {
+			return cue.Selector{}, err
+		}
+		return p.Selectors()[0], nil
+	case *ast.BasicLit:
+		name, _, err := ast.LabelName(l)
+		if err != nil {
+			return cue.Selector{}, err
+		}
+		return cue.Str(name), nil
+	}
+	return cue.Selector{}, fmt.Errorf("query: unsupported label")
+}
+
+func newField(sel cue.Selector, x ast.Expr) *ast.Field {
+	f := &ast.Field{Label: label(sel), Value: x}
+	ast.SetRelPos(f, token.Newline)
+	return f
+}
+
+// hasFields reports whether v has every regular field of t, at any depth.
+// Unification alone would add the missing ones: web: #Stateful would
+// succeed and add volume: string.
+func hasFields(t, v cue.Value) bool {
+	it, err := t.Fields()
+	if err != nil {
+		return true
+	}
+	for it.Next() {
+		sub := v.LookupPath(cue.MakePath(it.Selector()))
+		if !sub.Exists() || !hasFields(it.Value(), sub) {
+			return false
+		}
+	}
+	return true
+}
+
+// onlyClosedness reports whether all errors are fields that a closed struct
+// does not allow.
+func onlyClosedness(err error) bool {
+	for _, e := range errors.Errors(err) {
+		format, _ := e.Msg()
+		if !strings.Contains(format, "not allowed") {
+			return false
+		}
+	}
+	return true
 }
 
 // pattern is a pattern constraint of the term: [label]: value.
@@ -222,10 +476,37 @@ func field(kb, t, u cue.Value, path cue.Path, sel cue.Selector) *ast.Field {
 	f := &ast.Field{Label: label(sel), Value: project(kb, t, u, sub)}
 	ast.SetRelPos(f, token.Newline)
 	if !inKB(kb, path, sel) {
+		text := "// not in KB"
+		if byPattern(kb, path, sel) {
+			text = "// not in KB; a pattern of the KB allows it"
+		}
 		ast.AddComment(f, &ast.CommentGroup{Line: true, Position: 4,
-			List: []*ast.Comment{{Text: "// not in KB"}}})
+			List: []*ast.Comment{{Text: text}}})
 	}
 	return f
+}
+
+// byPattern reports whether a pattern of the KB at path, such as
+// [Name=string]: {...}, matches the label sel.
+func byPattern(kb cue.Value, path cue.Path, sel cue.Selector) bool {
+	if sel.LabelType() != cue.StringLabel {
+		return false
+	}
+	it, err := kb.LookupPath(path).Fields(cue.Patterns(true))
+	if err != nil {
+		return false
+	}
+	for it.Next() {
+		ps := it.Selector()
+		if ps.ConstraintType() != cue.PatternConstraint {
+			continue
+		}
+		p := ps.Pattern()
+		if p.Unify(p.Context().Encode(sel.Unquoted())).Err() == nil {
+			return true
+		}
+	}
+	return false
 }
 
 // inKB reports whether the KB declares sel under path, including optional

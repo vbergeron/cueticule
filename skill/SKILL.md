@@ -154,7 +154,39 @@ These are the usual terms:
 | A check of a value | `services: pay: db: replicas: 1` |
 | A check of a type | `services: pay: web: #WebApp` |
 
-## Procedure 4: Check a change before you make it
+## Procedure 4: Select the items that match
+
+A usual query applies a pattern to all the items. If one item does not
+agree, the query fails. To get only the items that agree, use `-select`.
+
+1. Write a term with a pattern, for example
+   `services: [string]: [string]: replicas: >2`.
+2. Run the query with `-select`:
+
+   ```sh
+   cueticule query -select ./kb '<term>'
+   ```
+
+3. Examine the exit code:
+   - 0: The result shows the items that agree with the term.
+   - 1: No item agrees with the term.
+   - 2: The term is not correct CUE, or it refers to an unknown name.
+
+These are the usual terms:
+
+| To get | Use this term |
+| --- | --- |
+| The items with a value | `services: [string]: [string]: port: 5432` |
+| The items in a range | `services: [string]: [string]: replicas: >2` |
+| The items of a type | `services: [string]: [string]: #Stateful` |
+| The index entries of a kind (on the index file) | `paths: [string]: kind: "int"` |
+
+NOTE: With `-select`, a type check is structural. An item agrees with
+`#Stateful` if it has all the fields of `#Stateful` and their values agree.
+The item can have more fields. Without `-select`, the extra fields cause an
+error.
+
+## Procedure 5: Check a change before you make it
 
 1. Write the change as a term.
 2. Query the KB with the term.
@@ -163,7 +195,7 @@ These are the usual terms:
 4. If the exit code is 0, make the change in the `.cue` file.
 5. Make the index again.
 
-## Procedure 5: Query the index
+## Procedure 6: Query the index
 
 The index is also a CUE file. Query it to find paths and types.
 
@@ -181,12 +213,14 @@ that you ask for.
 
 ## Limits
 
-- Definitions are closed. The term `x: #Stateless` fails if `x` is a
-  `#Stateless` with more fields. To find the paths of a type, use the
-  `usedAt` field of the index.
+- Without `-select`, definitions are closed. The term `x: #Stateless` fails
+  if `x` is a `#Stateless` with more fields. Use `-select`, or the `usedAt`
+  field of the index.
 - The index does not show each value. To get the value of one path, query
   the KB.
 - The comment `// not in KB` in a result shows a path that is in the term
-  but not in the KB. Find the correct path in the index.
+  but not in the KB. Find the correct path in the index. The comment
+  `// not in KB; a pattern of the KB allows it` shows a new name that the
+  KB permits.
 - The tool does not read an index file that is in the KB folder. After you
   change the KB, make the index again.

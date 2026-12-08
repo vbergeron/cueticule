@@ -4,14 +4,15 @@
 // Usage:
 //
 //	cueticule index [-pkg name] [-t tag]... [-cuepkg name] [-depth n] [-o file] <dir|file>
-//	cueticule query [-pkg name] [-t tag]... [-f termfile] <dir|file> [term]
+//	cueticule query [-select] [-pkg name] [-t tag]... [-f termfile] <dir|file> [term]
 //	cueticule guide
 //
 // index writes an index of the KB: its definitions (the types and their
 // taxonomy) and every path with its kind, value and declaration sites, one
 // per line. The index is CUE with its own schema.
 // query unifies a CUE term with the whole KB and prints the result,
-// projected onto the shape of the term. It works on the index as well.
+// projected onto the shape of the term. With -select, the patterns of the
+// term filter the KB instead. It works on the index as well.
 // guide prints the instructions for agents (skill/SKILL.md).
 package main
 
@@ -24,7 +25,7 @@ const usage = `cueticule — make an agent aware of how a CUE knowledge base is 
 
 usage:
   cueticule index [-pkg name] [-t tag]... [-cuepkg name] [-depth n] [-o file] <dir|file>
-  cueticule query [-pkg name] [-t tag]... [-f termfile] <dir|file> [term]
+  cueticule query [-select] [-pkg name] [-t tag]... [-f termfile] <dir|file> [term]
   cueticule guide
 
 index  writes a one-line-per-path index of the KB, in CUE
