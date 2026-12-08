@@ -53,8 +53,18 @@ cueticule guide > .claude/skills/cueticule/SKILL.md
 ## index
 
 ```sh
-cueticule index [-pkg name] [-t tag]... [-merge] [-cuepkg kbindex] [-depth n] [-o kbindex.cue] <dir|file>
+cueticule index [-pkg name] [-t tag]... [-merge] [-cuepkg kbindex] [-depth n] [-o kbindex.cue] [dir|file]
 ```
+
+| Option | Default |
+| --- | --- |
+| `dir\|file` | `.`, the current folder |
+| `-pkg` | the package with files at the top of the folder, or the only package |
+| `-t` | no tags |
+| `-merge` | off: one instance per folder |
+| `-cuepkg` | `kbindex` |
+| `-depth` | `0`: no limit |
+| `-o` | stdout |
 
 The index describes the **shape** of the KB, not each of its values.
 Siblings that share a shape become one entry, labeled `[string]`, with a
@@ -150,8 +160,18 @@ index lists in `excluded` the files that a build attribute removes.
 ## query
 
 ```sh
-cueticule query [-select] [-in instance] [-pkg name] [-t tag]... [-merge] [-f termfile|-] <dir|file> [term]
+cueticule query [-select] [-in instance] [-pkg name] [-t tag]... [-merge] [-f termfile|-] [dir|file] [term]
 ```
+
+| Option | Default |
+| --- | --- |
+| `dir\|file` | `.`, the current folder: with one argument, it is the term (or the KB, with `-f`) |
+| `-select` | off: the term is unified with the KB |
+| `-in` | the instances that have the paths of the term, else all |
+| `-pkg`, `-t`, `-merge` | as for `index` |
+| `-f` | none: the term is the last argument |
+
+From inside the KB, `cueticule query 'team: _'` is enough.
 
 The term is ordinary CUE, unified with the whole KB:
 

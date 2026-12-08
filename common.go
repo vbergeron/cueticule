@@ -439,9 +439,9 @@ type tagFlags []string
 func (t *tagFlags) String() string     { return strings.Join(*t, ",") }
 func (t *tagFlags) Set(s string) error { *t = append(*t, s); return nil }
 
-const mergeUsage = "evaluate all the files under the folder as one instance, not one instance per folder"
+const mergeUsage = "evaluate all the files under the folder as one instance (default: false, one instance per folder, as CUE does)"
 
-const tagUsage = "build tag for @if and @tag attributes, as in name or name=value (repeatable)"
+const tagUsage = "build tag for @if and @tag attributes, as in name or name=value (repeatable; default: none)"
 
 func fail(err error) int {
 	fmt.Fprintln(os.Stderr, "cueticule:", err)

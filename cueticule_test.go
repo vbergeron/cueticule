@@ -635,3 +635,39 @@ func TestQueryParseError(t *testing.T) {
 		t.Errorf("exit %d, stderr %q", code, msg)
 	}
 }
+
+// TestDefaultKBPath checks that the KB defaults to the current folder.
+func TestDefaultKBPath(t *testing.T) {
+	abs, err := filepath.Abs(kbDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(abs)
+	// Silence the commands' stdout.
+	null, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer null.Close()
+	stdout, stderr := os.Stdout, os.Stderr
+	os.Stdout, os.Stderr = null, null
+	defer func() { os.Stdout, os.Stderr = stdout, stderr }()
+
+	cases := []struct {
+		name string
+		code int
+		run  func() int
+	}{
+		{"query term", 0, func() int { return runQuery([]string{"services: pay: db: replicas: 3"}) }},
+		{"query conflict", 1, func() int { return runQuery([]string{"services: pay: db: replicas: 1"}) }},
+		{"query dir term", 0, func() int { return runQuery([]string{".", "team: _"}) }},
+		{"query dir without term", 2, func() int { return runQuery([]string{"."}) }},
+		{"index", 0, func() int { return runIndex([]string{"-depth", "1"}) }},
+		{"index two args", 2, func() int { return runIndex([]string{".", "."}) }},
+	}
+	for _, c := range cases {
+		if got := c.run(); got != c.code {
+			t.Errorf("%s: exit code %d, want %d", c.name, got, c.code)
+		}
+	}
+}
