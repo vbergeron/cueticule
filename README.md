@@ -71,8 +71,10 @@ paths: {
   entries of `paths` that have each type, with the number of paths.
 - `paths`: the shape of the data. `kind`, `value`, `examples` and `type`
   come from evaluation. `is` comes from the declarations, including the
-  ones made through a pattern. A field with a lower `count` than its
-  parent is missing from some of the parent's paths.
+  ones made through a pattern. For a disjunction of definitions
+  (`#App | #Job`), `oneOf` lists them and `is` gives the ones each value
+  fits: `is: {"#Job": 2, "#App": 1}`. A field with a lower `count` than
+  its parent is missing from some of the parent's paths.
 - `files` is an inverted index, for structs only: the files that declare
   each struct entry. To find the declaration of a field, grep its last
   label in the files of its struct.
