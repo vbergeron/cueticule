@@ -42,6 +42,25 @@ defs: [#Key]: #Def
 // paths is the shape of the KB's data, parents before children.
 paths: [#Key]: #Path
 
+// Pattern is a pattern constraint of the KB: [match] or [alias=match].
+#Pattern: {
+	// match is the constraint on the labels: string, =~"^a", ...
+	match: string
+	// alias is the name the pattern gives to the label, for its fields.
+	alias?: string
+}
+
+// Label links a value to the label of a pattern: with [N=string]: {name:
+// N}, the value of name is the label that matches the pattern.
+#Label: {
+	// alias is the name of the label, as in the pattern.
+	alias: string
+	// pattern is the key of the pattern entry that defines the alias.
+	pattern: #Key
+	// expr is the value, when it is more than the alias: "queue-\(Q)".
+	expr?: string
+}
+
 #Def: {
 	// files lists the files that declare the definition.
 	files?: [...#File]
@@ -90,6 +109,10 @@ paths: [#Key]: #Path
 	// inferred marks paths merged because they look the same, not because
 	// of a pattern of the KB.
 	inferred?: true
+	// pattern describes a pattern of the KB that the entry stands for.
+	pattern?: #Pattern
+	// label says that the value is computed from the label of a pattern.
+	label?: #Label
 	// files lists the files that declare the path, for structs only: it
 	// is an inverted index of the KB's files. To find the declarations of
 	// a field, grep its last label in the files of its struct. CUE unifies

@@ -44,7 +44,8 @@ declare them. These siblings are:
 - the fields of a pattern (`[string]`, `[=~"^a"]`), each under the pattern
   it matches;
 - the fields that a comprehension generates, labeled `(expr)`;
-- sibling structs with mostly the same fields, marked `inferred`;
+- sibling structs with mostly the same fields, marked `inferred`, which
+  have no `pattern` object;
 - the elements of a list of structs or lists, labeled `[int]`. A list of
   scalars keeps its value on one line.
 
@@ -59,7 +60,7 @@ defs: {
 	// ...
 }
 paths: {
-	"services.[string].[string]": {kind: "struct", count: 2, keys: ["db", "web"], is: {"#ReplicatedDB": 1, "#WebApp": 1}, files: ["env/prod.cue", "svc/base.cue", "svc/pay.cue"]}
+	"services.[string].[string]": {kind: "struct", count: 2, keys: ["db", "web"], is: {"#ReplicatedDB": 1, "#WebApp": 1}, pattern: {match: "string", alias: "Name"}, files: ["env/prod.cue", "svc/base.cue", "svc/pay.cue"]}
 	"services.[string].[string].replicas": {kind: "int", count: 2, examples: [3, 2]}
 	"services.[string].[string].volume": {kind: "string", count: 1, value: "pay-data"}
 	"monitors.(\\(team)-\\(k))": {kind: "struct", count: 2, keys: ["pay-db", "pay-web"], files: ["env/prod.cue"]}
