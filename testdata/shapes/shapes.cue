@@ -38,3 +38,9 @@ workers: report: schedule: "@weekly"
 // A value computed from a pattern's label.
 queues: [Q=string]: {id: "queue-\(Q)", dlq: "\(Q).dead"}
 queues: orders: {}
+
+// A definition that is a disjunction.
+#Any: #App | #Job
+jobs: [string]: #Any
+jobs: nightly: {name: "n", schedule: "@daily"}
+jobs: site: {name: "s", port: 443}

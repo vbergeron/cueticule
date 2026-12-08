@@ -68,6 +68,10 @@ paths: [#Key]: #Path
 	// embeddedBy those built from it (its children): the taxonomy.
 	embeds?: [...#Key]
 	embeddedBy?: [...#Key]
+	// oneOf lists the definitions of a definition that is a disjunction
+	// (#Any: #A | #B). A path declared as it also gets in is the ones
+	// its value fits.
+	oneOf?: [...#Key]
 	// fields are the fields of the definition once expanded, with what
 	// they accept. A ? marks an optional field.
 	fields?: [string]: string

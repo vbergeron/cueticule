@@ -157,6 +157,7 @@ type def struct {
 	files      []string
 	embeds     []string
 	embeddedBy []string
+	oneOf      []string    // the definitions of its disjunction: #A | #B
 	fields     [][2]string // relative path, type
 }
 
@@ -210,7 +211,7 @@ func buildIndex(kf *kbFiles, maxDepth int) *index {
 	sh := &shaper{ctx: ctx}
 	sh.inherit(ix.root)
 	if kb.Exists() {
-		resolve(kb, ix.root)
+		ix.resolve(kb, ix.root)
 	}
 	ix.shape = sh.shape(ix.root, 0)
 	return ix
@@ -455,6 +456,7 @@ func (ix *index) merge(sx *syntaxIndex) {
 					d.files = addUnique(d.files, fileOf(s.loc))
 				}
 				d.embeds = dc.is
+				d.oneOf = dc.oneOf
 			}
 			continue // fields of definitions are listed in defs
 		}
@@ -719,10 +721,21 @@ func (sh *shaper) apply(r, p *node) {
 // value is: those that unify with the value without a conflict. If
 // several do, because the value is still open, the ones that make it
 // complete are kept, if any.
-func resolve(kb cue.Value, n *node) {
-	if len(n.oneOf) > 0 && n.wild == "" && n.val.Exists() {
+//
+// A path declared as a definition that is itself a disjunction (#Any: #A |
+// #B) is resolved the same way, against the branches of the definition.
+func (ix *index) resolve(kb cue.Value, n *node) {
+	candidates := append([]string(nil), n.oneOf...)
+	for i := 0; i < len(n.is); i++ {
+		if d, ok := ix.defs[n.is[i]]; ok {
+			for _, b := range d.oneOf {
+				candidates = addUnique(candidates, b)
+			}
+		}
+	}
+	if len(candidates) > 0 && n.wild == "" && n.val.Exists() {
 		var fits, complete []string
-		for _, d := range n.oneOf {
+		for _, d := range candidates {
 			dv := kb.LookupPath(cue.ParsePath(d))
 			if !dv.Exists() {
 				continue
@@ -744,7 +757,7 @@ func resolve(kb cue.Value, n *node) {
 		}
 	}
 	for _, c := range n.kids {
-		resolve(kb, c)
+		ix.resolve(kb, c)
 	}
 }
 
@@ -962,6 +975,9 @@ func (ix *index) cue(cuePkg string) string {
 		}
 		if len(d.embeddedBy) > 0 {
 			parts = append(parts, "embeddedBy: "+list(d.embeddedBy))
+		}
+		if len(d.oneOf) > 0 {
+			parts = append(parts, "oneOf: "+list(d.oneOf))
 		}
 		if len(d.fields) > 0 {
 			var fs []string
