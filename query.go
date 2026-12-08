@@ -38,10 +38,12 @@ func runQuery(args []string) int {
 	pkg := fs.String("pkg", "", "package to query (default: the only package found)")
 	termFile := fs.String("f", "", "read the term from this file (- for stdin) instead of the command line")
 	sel := fs.Bool("select", false, "filter: keep the fields that match a [pattern] of the term, and check types without closedness")
+	in := fs.String("in", "", "query this instance (a folder of the KB, as in the index), or all of them with all")
+	merge := fs.Bool("merge", false, mergeUsage)
 	var tags tagFlags
 	fs.Var(&tags, "t", tagUsage)
 	fs.Usage = func() {
-		fmt.Fprintf(os.Stderr, "usage: cueticule query [-select] [-pkg name] [-t tag]... [-f termfile] <dir|file> [term]\n")
+		fmt.Fprintf(os.Stderr, "usage: cueticule query [-select] [-in instance] [-pkg name] [-t tag]... [-merge] [-f termfile] <dir|file> [term]\n")
 		fs.PrintDefaults()
 	}
 	fs.Parse(args)
@@ -71,7 +73,7 @@ func runQuery(args []string) int {
 	if *sel {
 		run = selectQuery
 	}
-	out, code, msg := run(fs.Arg(0), *pkg, tags, src)
+	out, code, msg := run(fs.Arg(0), kbOpts{pkg: *pkg, tags: tags, merge: *merge}, *in, src)
 	fmt.Fprint(os.Stderr, msg)
 	fmt.Print(out)
 	return code
@@ -79,14 +81,13 @@ func runQuery(args []string) int {
 
 // query unifies the term src with the KB at root. It returns the projected
 // result, the exit code (0 ok, 1 conflict or broken KB, 2 bad term), and an
-// error message for stderr.
-func query(root, pkg string, tags []string, src string) (out string, code int, msg string) {
-	ctx := cuecontext.New()
-	kb, msg := evalKB(ctx, root, pkg, tags)
-	if msg != "" {
-		return "", 1, msg
-	}
+// error message for stderr. in names the instance to query; see across.
+func query(root string, o kbOpts, in, src string) (out string, code int, msg string) {
+	return across(root, o, in, src, false, queryOne)
+}
 
+// queryOne queries the value kb of one instance.
+func queryOne(ctx *cue.Context, kb cue.Value, src string) (out string, code int, msg string) {
 	// The term is compiled in the scope of the KB, so it can use the KB's
 	// definitions: "services: pay: web: #Stateful" asks whether web is one.
 	term := ctx.CompileString(src, cue.Filename("query"), cue.Scope(kb))
@@ -100,6 +101,9 @@ func query(root, pkg string, tags []string, src string) (out string, code int, m
 	}
 
 	res := project(kb, term, u, cue.Path{})
+	if hollow(res) {
+		return "", 0, "cueticule: no field of the KB matches the term\n"
+	}
 	var node ast.Node = res
 	if s, ok := res.(*ast.StructLit); ok {
 		node = &ast.File{Decls: s.Elts} // print top-level fields without braces
@@ -114,21 +118,241 @@ func query(root, pkg string, tags []string, src string) (out string, code int, m
 	return string(b), 0, ""
 }
 
-// evalKB loads and evaluates the KB. It returns a message for stderr if
-// the KB does not parse or evaluate.
-func evalKB(ctx *cue.Context, root, pkg string, tags []string) (cue.Value, string) {
-	kf, err := loadKB(root, pkg, tags)
+// answer is the result of a query on one instance.
+type answer struct {
+	name     string
+	out, msg string
+	code     int
+}
+
+// across runs one on the instances of the KB that in names: one instance,
+// or "all". If in is empty, it runs on the instances that have a top-level
+// field of the term, or on the only instance. The answers that agree are
+// printed once; else each has a header that names its instances.
+//
+// The exit code is 2 if the term is not valid in an instance. Else, with
+// anyOK (select mode), it is 0 if one instance matches; without it, it is 0
+// if all agree with the term.
+func across(root string, o kbOpts, in, src string, anyOK bool,
+	one func(ctx *cue.Context, kb cue.Value, src string) (string, int, string)) (string, int, string) {
+	kf, err := loadKB(root, o)
 	if err != nil {
-		return cue.Value{}, "cueticule: " + err.Error() + "\n"
+		return "", 1, "cueticule: " + err.Error() + "\n"
 	}
 	if len(kf.parseErrs) > 0 {
-		return cue.Value{}, "cueticule: the KB does not parse:\n" + strings.Join(kf.parseErrs, "\n") + "\n"
+		return "", 1, "cueticule: the KB does not parse:\n" + strings.Join(kf.parseErrs, "\n") + "\n"
 	}
-	kb, err := kf.eval(ctx)
+	if len(kf.tagErrs) > 0 {
+		return "", 1, "cueticule: " + strings.Join(kf.tagErrs, "\n") + "\n"
+	}
+	ctx := cuecontext.New()
+	var chosen []*instance
+	switch {
+	case in == "all":
+		chosen = kf.instances
+	case in != "":
+		i := kf.find(in)
+		if i == nil {
+			return "", 1, fmt.Sprintf("cueticule: no instance %q; the instances are %s\n", in, list(kf.names()))
+		}
+		chosen = []*instance{i}
+	case len(kf.instances) == 1:
+		chosen = kf.instances
+	}
+
+	values := map[*instance]cue.Value{}
+	var answers []answer
+	evalIn := func(i *instance) (cue.Value, bool) {
+		if v, ok := values[i]; ok {
+			return v, true
+		}
+		v, err := i.eval(ctx)
+		if err != nil {
+			answers = append(answers, answer{name: i.name, code: 1,
+				msg: "cueticule: the KB itself does not evaluate:\n" + errors.Details(err, nil)})
+			return v, false
+		}
+		values[i] = v
+		return v, true
+	}
+	if chosen == nil {
+		paths := termPaths(src)
+		for _, i := range kf.instances {
+			v, ok := evalIn(i)
+			if ok && hasPath(v, paths) {
+				chosen = append(chosen, i)
+			}
+		}
+		if chosen == nil {
+			chosen = kf.instances
+		}
+	}
+	for _, i := range chosen {
+		v, ok := evalIn(i)
+		if !ok {
+			continue
+		}
+		out, code, msg := one(ctx, v, src)
+		answers = append(answers, answer{name: i.name, out: out, msg: msg, code: code})
+	}
+	out, code, msg := combine(answers, len(chosen) > 1, anyOK)
+	return out, code, kf.relative(msg)
+}
+
+// combine merges the answers of the instances.
+func combine(answers []answer, many, anyOK bool) (string, int, string) {
+	if !many && len(answers) == 1 {
+		a := answers[0]
+		return a.out, a.code, a.msg
+	}
+	code, oks := 0, 0
+	for _, a := range answers {
+		switch {
+		case a.code == 2:
+			return "", 2, a.msg
+		case a.code == 0:
+			oks++
+		default:
+			code = 1
+		}
+	}
+	if anyOK {
+		code = 1
+		if oks > 0 {
+			code = 0
+		}
+	}
+	// Group the answers with the same output, and the same message.
+	var outs, msgs []string
+	byOut, byMsg := map[string][]string{}, map[string][]string{}
+	for _, a := range answers {
+		if a.code == 0 && a.out != "" {
+			if _, ok := byOut[a.out]; !ok {
+				outs = append(outs, a.out)
+			}
+			byOut[a.out] = append(byOut[a.out], a.name)
+			continue
+		}
+		if anyOK && oks > 0 && a.code == 1 {
+			continue // an instance without a match
+		}
+		if a.code == 0 && hasOut(answers) {
+			continue // no field matches here, but in another instance
+		}
+		if a.msg != "" {
+			if _, ok := byMsg[a.msg]; !ok {
+				msgs = append(msgs, a.msg)
+			}
+			byMsg[a.msg] = append(byMsg[a.msg], a.name)
+		}
+	}
+	var msg strings.Builder
+	for _, m := range msgs {
+		word := "instance"
+		if len(byMsg[m]) > 1 {
+			word = "instances"
+		}
+		fmt.Fprintf(&msg, "%s %s: %s", word, strings.Join(byMsg[m], ", "), m)
+	}
+	var b strings.Builder
+	if len(outs) == 1 && len(byOut[outs[0]]) == len(answers) {
+		b.WriteString(outs[0]) // all instances agree
+	} else {
+		for i, o := range outs {
+			if i > 0 {
+				b.WriteString("\n")
+			}
+			fmt.Fprintf(&b, "// instance: %s\n%s", strings.Join(byOut[o], ", "), o)
+		}
+	}
+	return b.String(), code, msg.String()
+}
+
+// hollow reports whether x is a struct with no field but empty structs:
+// the projection of patterns that match nothing.
+func hollow(x ast.Expr) bool {
+	st, ok := x.(*ast.StructLit)
+	if !ok {
+		return false
+	}
+	for _, d := range st.Elts {
+		f, ok := d.(*ast.Field)
+		if !ok || !hollow(f.Value) {
+			return false
+		}
+	}
+	return true
+}
+
+func hasOut(answers []answer) bool {
+	for _, a := range answers {
+		if a.code == 0 && a.out != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// termPaths returns the paths of the term, each up to its first pattern or
+// leaf, or nil if the term does not parse.
+func termPaths(src string) [][]cue.Selector {
+	expr, err := parseTerm(src)
 	if err != nil {
-		return cue.Value{}, "cueticule: the KB itself does not evaluate:\n" + errors.Details(err, nil)
+		return nil
 	}
-	return kb, ""
+	var paths [][]cue.Selector
+	var walk func(x ast.Expr, path []cue.Selector)
+	walk = func(x ast.Expr, path []cue.Selector) {
+		fields, ok := navigable(x)
+		if !ok {
+			paths = append(paths, path)
+			return
+		}
+		for _, f := range fields {
+			sel, err := selectorOf(f.Label)
+			if err != nil {
+				paths = append(paths, path) // a pattern
+				continue
+			}
+			walk(f.Value, append(path[:len(path):len(path)], sel))
+		}
+	}
+	walk(expr, nil)
+	return paths
+}
+
+// hasPath reports whether kb has one of the paths in full. With no paths,
+// it does.
+func hasPath(kb cue.Value, paths [][]cue.Selector) bool {
+	if paths == nil {
+		return true
+	}
+	for _, p := range paths {
+		ok := true
+		for i, sel := range p {
+			if !inKB(kb, cue.MakePath(p[:i]...), sel) {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			return true
+		}
+	}
+	return false
+}
+
+// parseTerm parses a term as an expression, or as a file body: a: 1\nb: 2.
+func parseTerm(src string) (ast.Expr, error) {
+	expr, err := parser.ParseExpr("query", src)
+	if err == nil {
+		return expr, nil
+	}
+	f, ferr := parser.ParseFile("query", src)
+	if ferr != nil {
+		return nil, err
+	}
+	return &ast.StructLit{Elts: f.Decls}, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -147,20 +371,18 @@ func evalKB(ctx *cue.Context, root, pkg string, tags []string) (cue.Value, strin
 // An entry kept by a pattern must match all of its fields, and each of its
 // own patterns must keep at least one field. The exit code is 0 if the term
 // matches, 1 if not or if the KB is broken, and 2 if the term is not valid.
-func selectQuery(root, pkg string, tags []string, src string) (out string, code int, msg string) {
-	expr, err := parser.ParseExpr("query", src)
-	if err != nil {
-		// A term written as a file body: a: 1\nb: 2.
-		f, ferr := parser.ParseFile("query", src)
-		if ferr != nil {
-			return "", 2, errors.Details(err, nil)
-		}
-		expr = &ast.StructLit{Elts: f.Decls}
+func selectQuery(root string, o kbOpts, in, src string) (out string, code int, msg string) {
+	if _, err := parseTerm(src); err != nil {
+		return "", 2, errors.Details(err, nil)
 	}
-	ctx := cuecontext.New()
-	kb, msg := evalKB(ctx, root, pkg, tags)
-	if msg != "" {
-		return "", 1, msg
+	return across(root, o, in, src, true, selectOne)
+}
+
+// selectOne matches the term against the value kb of one instance.
+func selectOne(ctx *cue.Context, kb cue.Value, src string) (out string, code int, msg string) {
+	expr, err := parseTerm(src)
+	if err != nil {
+		return "", 2, errors.Details(err, nil)
 	}
 	s := &selector{kb: kb}
 	res, ok := s.match(expr, kb, cue.Path{})

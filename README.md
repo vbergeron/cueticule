@@ -34,7 +34,7 @@ cueticule guide > .claude/skills/cueticule/SKILL.md
 ## index
 
 ```sh
-cueticule index [-pkg name] [-t tag]... [-cuepkg kbindex] [-depth n] [-o kbindex.cue] <dir|file>
+cueticule index [-pkg name] [-t tag]... [-merge] [-cuepkg kbindex] [-depth n] [-o kbindex.cue] <dir|file>
 ```
 
 The index describes the **shape** of the KB, not each of its values.
@@ -60,11 +60,11 @@ defs: {
 	// ...
 }
 paths: {
-	"services.[string].[string]": {kind: "struct", count: 2, keys: ["db", "web"], is: {"#ReplicatedDB": 1, "#WebApp": 1}, pattern: {match: "string", alias: "Name"}, files: ["env/prod.cue", "svc/base.cue", "svc/pay.cue"]}
+	"services.[string].[string]": {kind: "struct", count: 2, keys: ["db", "web"], is: {"#ReplicatedDB": 1, "#WebApp": 1}, pattern: {match: "string", alias: "Name"}, files: ["svc/base.cue", "svc/pay.cue", "svc/prod.cue"]}
 	"services.[string].[string].replicas": {kind: "int", count: 2, examples: [3, 2]}
 	"services.[string].[string].volume": {kind: "string", count: 1, value: "pay-data"}
-	"monitors.(\\(team)-\\(k))": {kind: "struct", count: 2, keys: ["pay-db", "pay-web"], files: ["env/prod.cue"]}
-	"team": {kind: "string", value: "platform", type: "string | *\"platform\"", optional: true}
+	"monitors.(\\(team)-\\(k))": {kind: "struct", count: 2, keys: ["pay-db", "pay-web"], files: ["svc/prod.cue"]}
+	"team": {kind: "string", value: "platform", type: "string | *\"platform\"", optional: true, in: ["svc"]}
 	// ...
 }
 ```
@@ -87,9 +87,42 @@ does not evaluate, the index lists the `errors` and the declarations,
 without types. An index written inside the KB folder is skipped by later
 runs.
 
-All `.cue` files of the package under the folder are evaluated together,
-through CUE's loader. If a `cue.mod` is at or above the folder, imports of
-the module and of its dependencies resolve. When the folder holds several
+### Instances
+
+Like CUE, each folder with files of the package is an **instance**: the
+files of the folder, plus those of the package in its parent folders, up to
+the module root (`cue.mod`), or up to the folder given without a module. A
+KB with its schema at the top and its data in `dev/` and `prod/` has three
+instances: `.`, `dev` and `prod`. `dev` and `prod` do not see each other.
+
+The index merges the instances. `instances` lists them with their own
+files, and `in` gives the instances of an entry when they differ from those
+of the entry above it. Values that differ between instances become
+`examples`. With `testdata/envs`:
+
+```cue
+instances: {
+	".": {files: ["base.cue"]}
+	"dev": {files: ["dev/dev.cue"]}
+	"prod": {files: ["prod/prod.cue"]}
+}
+paths: {
+	"services": {kind: "struct", files: ["base.cue", "dev/dev.cue", "prod/prod.cue"]}
+	"services.[string]": {kind: "struct", count: 2, keys: ["api", "web"], is: ["#Svc"], pattern: {match: "string", alias: "N"}, files: ["base.cue", "dev/dev.cue", "prod/prod.cue"], in: ["dev", "prod"]}
+	"services.[string].replicas": {kind: "int", count: 2, examples: [1, 3, 2]}
+	"debug": {kind: "bool", value: true, in: ["dev"]}
+}
+```
+
+A KB written as one package over several folders, where a folder uses what
+a sibling declares, does not evaluate this way. `-merge` evaluates all the
+files under the folder as one instance; the index then says
+`layout: "merged"`.
+
+### Modules and tags
+
+CUE's loader builds each instance. If a `cue.mod` is at or above the folder,
+imports of the module and of its dependencies resolve. When the folder holds several
 packages, the one with files at the top of the folder is taken; else choose
 with `-pkg`. `-t` sets build tags, as with `cue -t`: `-t prod` keeps the files
 marked `@if(prod)`, and `-t env=prod` fills a field marked `@tag(env)`. The
@@ -98,7 +131,7 @@ index lists in `excluded` the files that a build attribute removes.
 ## query
 
 ```sh
-cueticule query [-select] [-pkg name] [-t tag]... [-f termfile|-] <dir|file> [term]
+cueticule query [-select] [-in instance] [-pkg name] [-t tag]... [-merge] [-f termfile|-] <dir|file> [term]
 ```
 
 The term is ordinary CUE, unified with the whole KB:
@@ -127,6 +160,25 @@ services.pay.db.replicas: conflicting values 1 and 3:
     query:1:30
     testdata/kb/svc/pay.cue:4:12
 ```
+
+### Instances
+
+`query` runs on the instances that have a path of the term in full, up to
+its first pattern. If none has one, it runs on all of them. When the
+answers agree, it prints one; else each answer has a header:
+
+```console
+$ cueticule query testdata/envs 'services: api: replicas: _'
+// instance: dev
+services: api: replicas: 1
+
+// instance: prod
+services: api: replicas: 3
+```
+
+`-in prod` queries one instance, and `-in all` all of them. A check fails
+(exit 1) if one instance does not agree. In select mode, the exit code is
+0 if one instance matches.
 
 ### Select mode
 
@@ -179,8 +231,6 @@ paths: {
 
 ## Limitations
 
-- All `.cue` files of the package under the folder form one instance, also
-  those in subfolders. CUE itself builds one instance per folder.
 - Without `-select`, definitions are closed, so a term like `x: #Stateless`
   fails on a value that is a more specific `#Stateless` with extra fields.
   Use `-select` for a structural check, or the index's `usedAt` for the

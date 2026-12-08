@@ -13,6 +13,7 @@ description: Use the cueticule CLI with a CUE knowledge base (a folder of .cue f
 | path | The location of a value in the KB, for example `services.pay.db.replicas`. |
 | index | The file that the `cueticule index` command writes. It describes all the paths and definitions of the KB. |
 | term | A CUE expression that you give to the `cueticule query` command. |
+| instance | A folder of the KB with its `.cue` files and the `.cue` files of its parent folders. CUE evaluates each instance alone. The root folder is the instance `.`. |
 
 ## Why to use this tool
 
@@ -80,12 +81,18 @@ Each entry has some of these fields:
 | `label` | The value comes from the label of a pattern: `alias` is the name of the label, `pattern` is the entry of the pattern, `expr` is the expression. |
 | `inferred` | The paths are merged because they look the same. The KB has no pattern for them. |
 | `files` | The files that declare the paths. Only a struct has this field. |
+| `in` | The instances that have the paths. The index shows `in` only if it is different from the entry above. If no entry above has `in`, all the instances have the paths. |
 
 NOTE: If the `count` of a field is less than the `count` of its parent,
 some of the parent paths do not have this field.
 
 The `errors` block shows only if the KB does not evaluate. In this
 condition, the paths have no `kind`, `value` or `type`.
+
+The `instances` block shows only if the KB has more than one instance. It
+gives the files of each instance folder. Each instance also has the files
+of the instances above it. If `layout: "merged"` shows, the index was made
+with `-merge`, and all the files are one instance.
 
 The `excluded` block shows the files that a build attribute such as
 `@if(prod)` removes for the tags. The index does not describe these files.
@@ -109,7 +116,7 @@ them more than the text of one `.cue` file.
 3. Grep these files for the last label of the path, with line numbers:
 
    ```sh
-   grep -n 'replicas:' svc/pay.cue env/prod.cue
+   grep -n 'replicas:' svc/pay.cue svc/prod.cue
    ```
 
 4. To find one path in a merged entry, also grep for a name from `keys`.
@@ -153,6 +160,23 @@ These are the usual terms:
 | A definition with all its fields | `#Database: _` |
 | A check of a value | `services: pay: db: replicas: 1` |
 | A check of a type | `services: pay: web: #WebApp` |
+
+### Query an instance
+
+If the index has an `instances` block, the query uses the instances that
+have the paths of the term. If the answers are different, each answer
+starts with a `// instance:` line.
+
+1. To query one instance, add `-in <instance>`. Get the name of the
+   instance from the `in` field of the index entry.
+2. To query all the instances, add `-in all`.
+
+NOTE: A check fails (exit code 1) if one instance does not agree with the
+term. The error starts with the name of the instance.
+
+CAUTION: If the KB uses the definitions of a sibling folder, the instances
+do not evaluate. The index then has an `errors` block. Make the index again
+with `-merge`, and give `-merge` to each query.
 
 ## Procedure 4: Select the items that match
 

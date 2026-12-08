@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -26,28 +28,51 @@ type parsed struct {
 	f   *ast.File
 }
 
+// kbOpts are the options that choose what of the KB is loaded.
+type kbOpts struct {
+	pkg   string
+	tags  []string // build tags for @if and @tag
+	merge bool     // one instance with all the files, not one per folder
+}
+
 // kbFiles is the parsed source of one package of the KB.
 type kbFiles struct {
 	pkg   string
 	root  string
 	base  string // absolute directory that file names are relative to
+	dir   string // absolute directory of CUE's loader: the module root, or base
 	files []parsed
+	// instances are the units that CUE evaluates. Like CUE, each folder
+	// with files of the package is one instance, with the files of the
+	// same package in its parent folders, up to the module root, or up to
+	// the KB root without a module. With -merge, one instance holds all
+	// the files.
+	instances []*instance
+	merged    bool
 	// excluded holds the files that a build attribute such as @if(prod)
 	// removes for the given tags. They are not in files.
 	excluded []string
-	// inst is CUE's build instance of the files, or nil if a file does not
-	// parse.
-	inst *build.Instance
+	// tagErrs holds the tags that no instance uses.
+	tagErrs []string
 	// parseErrs holds one message per file that did not parse cleanly. Its
 	// partial syntax tree, if any, is still in files.
 	parseErrs []string
+}
+
+// instance is one unit of evaluation.
+type instance struct {
+	name  string   // folder relative to the KB root: ".", "svc", "svc/eu"
+	own   []string // files of the folder itself
+	files []parsed // all its files, with those of the parent folders
+	inst  *build.Instance
 }
 
 // loadKB parses all .cue files under root and keeps those of package pkg (or
 // of the only package found). root may also be a single .cue file. The files
 // then go through CUE's loader, which finds the module (cue.mod) at or above
 // root, resolves its imports and applies build attributes for tags.
-func loadKB(root, pkg string, tags []string) (*kbFiles, error) {
+func loadKB(root string, o kbOpts) (*kbFiles, error) {
+	pkg := o.pkg
 	paths, err := collect(root)
 	if err != nil {
 		return nil, err
@@ -120,37 +145,244 @@ func loadKB(root, pkg string, tags []string) (*kbFiles, error) {
 	if kf.base, err = filepath.Abs(base); err != nil {
 		return nil, err
 	}
+	if err := kf.ancestors(); err != nil {
+		return nil, err
+	}
+	kf.split(o.merge)
 	if len(kf.parseErrs) == 0 {
-		kf.instance(tags)
+		kf.build(o.tags)
 	}
 	return kf, nil
 }
 
-// instance makes the build instance with CUE's loader and drops the files
-// that it excludes.
-func (kf *kbFiles) instance(tags []string) {
-	args := make([]string, len(kf.files))
-	for i, p := range kf.files {
-		args[i] = filepath.Join(kf.base, filepath.FromSlash(p.rel))
+// ancestors adds the files of the package in the folders between the module
+// root and the KB root: CUE adds them to every instance below.
+func (kf *kbFiles) ancestors() error {
+	kf.dir = kf.base
+	fi, err := os.Stat(kf.root)
+	if err != nil || !fi.IsDir() {
+		return nil // a single file is evaluated alone, as with cue
 	}
-	insts := load.Instances(args, &load.Config{Dir: kf.base, Tags: tags})
-	if len(insts) != 1 {
-		return
+	mod := moduleRoot(kf.base)
+	if mod == "" {
+		return nil
 	}
-	kf.inst = insts[0]
-	ignored := map[string]bool{}
-	for _, f := range kf.inst.IgnoredFiles {
-		ignored[f.Filename] = true
-	}
-	kept := kf.files[:0]
-	for i, p := range kf.files {
-		if ignored[args[i]] {
-			kf.excluded = append(kf.excluded, p.rel)
-		} else {
-			kept = append(kept, p)
+	kf.dir = mod
+	var add []parsed
+	for d := filepath.Dir(kf.base); strings.HasPrefix(d, mod); d = filepath.Dir(d) {
+		paths, _ := filepath.Glob(filepath.Join(d, "*.cue"))
+		sort.Strings(paths)
+		for _, path := range paths {
+			name := filepath.Base(path)
+			if strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") {
+				continue
+			}
+			src, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			if strings.HasPrefix(string(src), generatedHeader) {
+				continue
+			}
+			f, err := parser.ParseFile(path, src, parser.ParseComments)
+			if f == nil || f.PackageName() != kf.pkg {
+				continue
+			}
+			if err != nil {
+				kf.parseErrs = append(kf.parseErrs, err.Error())
+			}
+			rel, _ := filepath.Rel(kf.base, path)
+			add = append(add, parsed{filepath.ToSlash(rel), f})
+		}
+		if d == mod {
+			break
 		}
 	}
-	kf.files = kept
+	kf.files = append(add, kf.files...)
+	return nil
+}
+
+// moduleRoot returns the folder at or above dir that has a cue.mod, or "".
+func moduleRoot(dir string) string {
+	for d := dir; ; d = filepath.Dir(d) {
+		if fi, err := os.Stat(filepath.Join(d, "cue.mod")); err == nil && fi.IsDir() {
+			return d
+		}
+		if filepath.Dir(d) == d {
+			return ""
+		}
+	}
+}
+
+// split groups the files into instances.
+func (kf *kbFiles) split(merge bool) {
+	fi, err := os.Stat(kf.root)
+	single := err == nil && !fi.IsDir()
+	if merge || single {
+		kf.merged = merge
+		in := &instance{name: ".", files: kf.files}
+		for _, p := range kf.files {
+			in.own = append(in.own, p.rel)
+		}
+		kf.instances = []*instance{in}
+		return
+	}
+	// folderOf is the instance folder of a file; files above the KB root
+	// belong to the root instance.
+	folderOf := func(rel string) string {
+		d := path.Dir(rel)
+		if d == ".." || strings.HasPrefix(d, "../") {
+			return "."
+		}
+		return d
+	}
+	var names []string
+	byName := map[string]*instance{}
+	for _, p := range kf.files {
+		d := folderOf(p.rel)
+		if byName[d] == nil {
+			byName[d] = &instance{name: d}
+			names = append(names, d)
+		}
+		byName[d].own = append(byName[d].own, p.rel)
+	}
+	sort.Slice(names, func(i, j int) bool {
+		if names[i] == "." || names[j] == "." {
+			return names[i] == "."
+		}
+		return names[i] < names[j]
+	})
+	for _, n := range names {
+		in := byName[n]
+		for _, p := range kf.files {
+			d := folderOf(p.rel)
+			if d == "." || d == n || strings.HasPrefix(n, d+"/") {
+				in.files = append(in.files, p)
+			}
+		}
+		kf.instances = append(kf.instances, in)
+	}
+}
+
+// build makes the build instances with CUE's loader and drops the files
+// that build attributes exclude.
+func (kf *kbFiles) build(tags []string) {
+	abs := func(rel string) string { return filepath.Join(kf.base, filepath.FromSlash(rel)) }
+	ignored := map[string]bool{}
+	unused := map[string]int{} // tag → instances that do not use it
+	for _, in := range kf.instances {
+		args := make([]string, len(in.files))
+		for i, p := range in.files {
+			args[i] = abs(p.rel)
+		}
+		// Like cue on ./..., a tag needs to be used by one instance only:
+		// load again without the tags this instance does not use.
+		use := append([]string(nil), tags...)
+		for {
+			insts := load.Instances(args, &load.Config{Dir: kf.dir, Tags: use})
+			if len(insts) != 1 {
+				break
+			}
+			in.inst = insts[0]
+			m := unusedTag.FindStringSubmatch(fmt.Sprint(in.inst.Err))
+			if m == nil {
+				break
+			}
+			i := indexOfTag(use, m[1])
+			if i < 0 {
+				break
+			}
+			unused[use[i]]++
+			use = append(use[:i:i], use[i+1:]...)
+		}
+		if in.inst == nil {
+			continue
+		}
+		for _, f := range in.inst.IgnoredFiles {
+			ignored[f.Filename] = true
+		}
+	}
+	for _, t := range tags {
+		if unused[t] == len(kf.instances) {
+			kf.tagErrs = append(kf.tagErrs, fmt.Sprintf("tag %q is not used in any file", t))
+		}
+	}
+	keep := func(ps []parsed) []parsed {
+		var kept []parsed
+		for _, p := range ps {
+			if !ignored[abs(p.rel)] {
+				kept = append(kept, p)
+			}
+		}
+		return kept
+	}
+	for _, p := range kf.files {
+		if ignored[abs(p.rel)] {
+			kf.excluded = append(kf.excluded, p.rel)
+		}
+	}
+	kf.files = keep(kf.files)
+	var insts []*instance
+	for _, in := range kf.instances {
+		in.files = keep(in.files)
+		var own []string
+		for _, f := range in.own {
+			if !ignored[abs(f)] {
+				own = append(own, f)
+			}
+		}
+		in.own = own
+		if len(own) > 0 {
+			insts = append(insts, in)
+		}
+	}
+	kf.instances = insts
+}
+
+var unusedTag = regexp.MustCompile(`tag "([^"]*)" not used in any file`)
+
+// indexOfTag returns the index of the tag named name in tags: prod or
+// env=prod.
+func indexOfTag(tags []string, name string) int {
+	for i, t := range tags {
+		if t == name || strings.HasPrefix(t, name+"=") {
+			return i
+		}
+	}
+	return -1
+}
+
+// relative rewrites the absolute file names in msg, as CUE's loader gives
+// them, relative to the working directory.
+func (kf *kbFiles) relative(msg string) string {
+	wd, err := os.Getwd()
+	if err != nil {
+		return msg
+	}
+	rel, err := filepath.Rel(wd, kf.dir)
+	if err != nil || rel == "." {
+		return strings.ReplaceAll(msg, kf.dir+string(filepath.Separator), "")
+	}
+	return strings.ReplaceAll(msg, kf.dir+string(filepath.Separator), rel+string(filepath.Separator))
+}
+
+// find returns the instance with the given name.
+func (kf *kbFiles) find(name string) *instance {
+	for _, in := range kf.instances {
+		if in.name == name {
+			return in
+		}
+	}
+	return nil
+}
+
+// names returns the names of the instances.
+func (kf *kbFiles) names() []string {
+	var ns []string
+	for _, in := range kf.instances {
+		ns = append(ns, in.name)
+	}
+	return ns
 }
 
 // collect returns all .cue files under root, sorted. Like CUE, it skips
@@ -183,15 +415,15 @@ func collect(root string) ([]string, error) {
 	return files, err
 }
 
-// eval evaluates the package.
-func (kf *kbFiles) eval(ctx *cue.Context) (cue.Value, error) {
-	if kf.inst == nil {
+// eval evaluates the instance.
+func (in *instance) eval(ctx *cue.Context) (cue.Value, error) {
+	if in.inst == nil {
 		return cue.Value{}, fmt.Errorf("the KB does not parse")
 	}
-	if err := kf.inst.Err; err != nil {
+	if err := in.inst.Err; err != nil {
 		return cue.Value{}, err
 	}
-	v := ctx.BuildInstance(kf.inst)
+	v := ctx.BuildInstance(in.inst)
 	if err := v.Err(); err != nil {
 		return v, err
 	}
@@ -206,6 +438,8 @@ type tagFlags []string
 
 func (t *tagFlags) String() string     { return strings.Join(*t, ",") }
 func (t *tagFlags) Set(s string) error { *t = append(*t, s); return nil }
+
+const mergeUsage = "evaluate all the files under the folder as one instance, not one instance per folder"
 
 const tagUsage = "build tag for @if and @tag attributes, as in name or name=value (repeatable)"
 

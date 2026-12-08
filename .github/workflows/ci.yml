@@ -42,7 +42,7 @@ jobs:
         run: |
           go build -o "$RUNNER_TEMP/cueticule" .
           CUE_VERSION=$(go list -m -f '{{.Version}}' cuelang.org/go)
-          for kb in testdata/kb testdata/shapes testdata/mod; do
+          for kb in testdata/kb testdata/shapes testdata/mod testdata/envs; do
             "$RUNNER_TEMP/cueticule" index -o "$RUNNER_TEMP/v.cue" "$kb"
             go run "cuelang.org/go/cmd/cue@$CUE_VERSION" vet -c "$RUNNER_TEMP/v.cue"
           done

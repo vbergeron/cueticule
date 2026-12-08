@@ -29,6 +29,19 @@ package kbindex
 // pkg is the name of the indexed CUE package.
 pkg: string
 
+// layout is "merged" when all the files were evaluated as one instance
+// (-merge). Else, like CUE, each folder with files of the package is one
+// instance, with the files of the package in its parent folders.
+layout?: "merged"
+
+// instances lists the instances by folder, relative to the root, when there
+// are several. files are those of the folder itself: an instance also has
+// the files of the instances above it.
+instances?: [#Instance]: {files: [...#File]}
+
+// Instance is the folder of an instance: ".", "svc", "svc/eu".
+#Instance: string
+
 // imports maps each imported package to the files that import it.
 imports?: [string]: [...#File]
 
@@ -82,6 +95,8 @@ paths: [#Key]: #Path
 	// usedAt maps each entry of paths that is this definition, or one
 	// built from it, to the number of paths it stands for.
 	usedAt?: [#Key]: int
+	// in lists the instances that have the definition, if not all.
+	in?: [...#Instance]
 }
 
 // Path is one path of the KB, or several merged into one entry: the fields
@@ -126,4 +141,8 @@ paths: [#Key]: #Path
 	// a field, grep its last label in the files of its struct. CUE unifies
 	// the declarations: several files can set the same path.
 	files?: [...#File]
+	// in lists the instances that have the path, when they differ from
+	// those of the entry above it. Without in on the entry or above it,
+	// all instances have the path. Query one with -in.
+	in?: [...#Instance]
 }
