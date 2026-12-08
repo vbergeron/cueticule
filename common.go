@@ -13,6 +13,7 @@ import (
 	"cuelang.org/go/cue"
 	"cuelang.org/go/cue/ast"
 	"cuelang.org/go/cue/build"
+	"cuelang.org/go/cue/load"
 	"cuelang.org/go/cue/parser"
 )
 
@@ -29,15 +30,24 @@ type parsed struct {
 type kbFiles struct {
 	pkg   string
 	root  string
+	base  string // absolute directory that file names are relative to
 	files []parsed
+	// excluded holds the files that a build attribute such as @if(prod)
+	// removes for the given tags. They are not in files.
+	excluded []string
+	// inst is CUE's build instance of the files, or nil if a file does not
+	// parse.
+	inst *build.Instance
 	// parseErrs holds one message per file that did not parse cleanly. Its
 	// partial syntax tree, if any, is still in files.
 	parseErrs []string
 }
 
-// load parses all .cue files under root and keeps those of package pkg (or
-// of the only package found). root may also be a single .cue file.
-func load(root, pkg string) (*kbFiles, error) {
+// loadKB parses all .cue files under root and keeps those of package pkg (or
+// of the only package found). root may also be a single .cue file. The files
+// then go through CUE's loader, which finds the module (cue.mod) at or above
+// root, resolves its imports and applies build attributes for tags.
+func loadKB(root, pkg string, tags []string) (*kbFiles, error) {
 	paths, err := collect(root)
 	if err != nil {
 		return nil, err
@@ -70,6 +80,23 @@ func load(root, pkg string) (*kbFiles, error) {
 			kf.parseErrs = append(kf.parseErrs, err.Error())
 		}
 	}
+	if pkg == "" && len(byPkg) > 1 {
+		// In a module, imported packages often live in subdirectories:
+		// take the only package with files at the top.
+		top := map[string]bool{}
+		for n, kf := range byPkg {
+			for _, p := range kf.files {
+				if !strings.Contains(p.rel, "/") {
+					top[n] = true
+				}
+			}
+		}
+		if len(top) == 1 {
+			for n := range top {
+				pkg = n
+			}
+		}
+	}
 	if pkg == "" {
 		if len(byPkg) != 1 {
 			names := make([]string, 0, len(byPkg))
@@ -90,7 +117,40 @@ func load(root, pkg string) (*kbFiles, error) {
 	if !ok {
 		return nil, fmt.Errorf("no files for package %q", pkg)
 	}
+	if kf.base, err = filepath.Abs(base); err != nil {
+		return nil, err
+	}
+	if len(kf.parseErrs) == 0 {
+		kf.instance(tags)
+	}
 	return kf, nil
+}
+
+// instance makes the build instance with CUE's loader and drops the files
+// that it excludes.
+func (kf *kbFiles) instance(tags []string) {
+	args := make([]string, len(kf.files))
+	for i, p := range kf.files {
+		args[i] = filepath.Join(kf.base, filepath.FromSlash(p.rel))
+	}
+	insts := load.Instances(args, &load.Config{Dir: kf.base, Tags: tags})
+	if len(insts) != 1 {
+		return
+	}
+	kf.inst = insts[0]
+	ignored := map[string]bool{}
+	for _, f := range kf.inst.IgnoredFiles {
+		ignored[f.Filename] = true
+	}
+	kept := kf.files[:0]
+	for i, p := range kf.files {
+		if ignored[args[i]] {
+			kf.excluded = append(kf.excluded, p.rel)
+		} else {
+			kept = append(kept, p)
+		}
+	}
+	kf.files = kept
 }
 
 // collect returns all .cue files under root, sorted. Like CUE, it skips
@@ -123,16 +183,15 @@ func collect(root string) ([]string, error) {
 	return files, err
 }
 
-// eval evaluates the package without CUE's module loader: the parsed files
-// are added to one build instance.
+// eval evaluates the package.
 func (kf *kbFiles) eval(ctx *cue.Context) (cue.Value, error) {
-	inst := build.NewContext().NewInstance(kf.root, nil)
-	for _, p := range kf.files {
-		if err := inst.AddSyntax(p.f); err != nil {
-			return cue.Value{}, err
-		}
+	if kf.inst == nil {
+		return cue.Value{}, fmt.Errorf("the KB does not parse")
 	}
-	v := ctx.BuildInstance(inst)
+	if err := kf.inst.Err; err != nil {
+		return cue.Value{}, err
+	}
+	v := ctx.BuildInstance(kf.inst)
 	if err := v.Err(); err != nil {
 		return v, err
 	}
@@ -141,6 +200,14 @@ func (kf *kbFiles) eval(ctx *cue.Context) (cue.Value, error) {
 
 // ---------------------------------------------------------------------------
 // Helpers
+
+// tagFlags collects the repeated -t flag.
+type tagFlags []string
+
+func (t *tagFlags) String() string     { return strings.Join(*t, ",") }
+func (t *tagFlags) Set(s string) error { *t = append(*t, s); return nil }
+
+const tagUsage = "build tag for @if and @tag attributes, as in name or name=value (repeatable)"
 
 func fail(err error) int {
 	fmt.Fprintln(os.Stderr, "cueticule:", err)

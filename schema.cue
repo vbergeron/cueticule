@@ -32,6 +32,10 @@ pkg: string
 // imports maps each imported package to the files that import it.
 imports?: [string]: [...#File]
 
+// excluded lists the files that a build attribute such as @if(prod) removes
+// for the tags given with -t. The index does not describe them.
+excluded?: [...#File]
+
 // errors lists why the KB does not parse or evaluate. When present, paths
 // only holds what is declared: no kind, value or type.
 errors?: [...string]

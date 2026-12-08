@@ -53,8 +53,10 @@ func runIndex(args []string) int {
 	out := fs.String("o", "", "output file (default: stdout)")
 	cuePkg := fs.String("cuepkg", "kbindex", "package name of the generated CUE file")
 	depth := fs.Int("depth", 0, "only list paths up to this many labels (0: no limit)")
+	var tags tagFlags
+	fs.Var(&tags, "t", tagUsage)
 	fs.Usage = func() {
-		fmt.Fprintf(os.Stderr, "usage: cueticule index [-pkg name] [-cuepkg name] [-depth n] [-o file] <dir|file>\n")
+		fmt.Fprintf(os.Stderr, "usage: cueticule index [-pkg name] [-t tag]... [-cuepkg name] [-depth n] [-o file] <dir|file>\n")
 		fs.PrintDefaults()
 	}
 	fs.Parse(args)
@@ -63,7 +65,7 @@ func runIndex(args []string) int {
 		return 2
 	}
 
-	kf, err := load(fs.Arg(0), *pkg)
+	kf, err := loadKB(fs.Arg(0), *pkg, tags)
 	if err != nil {
 		return fail(err)
 	}
@@ -162,10 +164,11 @@ type def struct {
 }
 
 type index struct {
-	pkg     string
-	imports map[string][]string // import path → files
-	impOrd  []string
-	errors  []string
+	pkg      string
+	imports  map[string][]string // import path → files
+	excluded []string            // files that build attributes exclude
+	impOrd   []string
+	errors   []string
 
 	defs     map[string]*def
 	defOrder []string
@@ -177,6 +180,7 @@ type index struct {
 func buildIndex(kf *kbFiles, maxDepth int) *index {
 	ix := &index{
 		pkg:      kf.pkg,
+		excluded: kf.excluded,
 		imports:  map[string][]string{},
 		defs:     map[string]*def{},
 		root:     &node{},
@@ -219,16 +223,17 @@ func buildIndex(kf *kbFiles, maxDepth int) *index {
 
 // errorLines renders each error on one line, with KB-relative positions.
 func errorLines(err error, kf *kbFiles) []string {
-	base := kf.root
-	if fi, e := os.Stat(base); e == nil && !fi.IsDir() {
-		base = filepath.Dir(base)
-	}
 	var out []string
 	for _, e := range errors.Errors(err) {
 		msg := e.Error()
 		var locs []string
 		for _, p := range errors.Positions(e) {
-			name, _ := filepath.Rel(base, p.Filename())
+			name := p.Filename()
+			if abs, e := filepath.Abs(name); e == nil {
+				if rel, e := filepath.Rel(kf.base, abs); e == nil {
+					name = rel
+				}
+			}
 			locs = append(locs, fmt.Sprintf("%s:%d", filepath.ToSlash(name), p.Line()))
 		}
 		if len(locs) > 0 {
@@ -954,6 +959,9 @@ func (ix *index) cue(cuePkg string) string {
 			fmt.Fprintf(&b, "\t%s: %s\n", q(p), list(ix.imports[p]))
 		}
 		b.WriteString("}\n")
+	}
+	if len(ix.excluded) > 0 {
+		fmt.Fprintf(&b, "excluded: %s\n", list(ix.excluded))
 	}
 	if len(ix.errors) > 0 {
 		b.WriteString("errors: [\n")
