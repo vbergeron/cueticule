@@ -30,7 +30,7 @@ jobs:
           GOARCH: ${{ matrix.goarch }}
           CGO_ENABLED: "0"
         run: |
-          name="cueticule_${GITHUB_REF_NAME}_${GOOS}_${GOARCH}"
+          name="cueticule_${GOOS}_${GOARCH}"
           mkdir -p "dist/$name"
           go build -trimpath -ldflags="-s -w" -o "dist/$name/cueticule" .
           echo "NAME=$name" >> "$GITHUB_ENV"
