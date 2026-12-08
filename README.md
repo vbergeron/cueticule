@@ -10,7 +10,7 @@ the result: it misses where a value comes from and what type it has.
 cueticule gives it two tools:
 
 - `index` writes an **index** of the KB: its types and the shape of its
-  data, one entry per line, with the files that declare each entry.
+  data, one entry per line, with the files that declare each struct.
 - `query` **asks** the KB: it unifies a CUE term with the whole KB and prints
   the answer, or the conflict with the locations involved.
 
@@ -58,10 +58,10 @@ defs: {
 }
 paths: {
 	"services.[string].[string]": {kind: "struct", count: 2, keys: ["db", "web"], is: {"#ReplicatedDB": 1, "#WebApp": 1}, files: ["env/prod.cue", "svc/base.cue", "svc/pay.cue"]}
-	"services.[string].[string].replicas": {kind: "int", count: 2, examples: [3, 2], files: ["env/prod.cue", "svc/pay.cue"]}
-	"services.[string].[string].volume": {kind: "string", count: 1, value: "pay-data", files: ["svc/pay.cue"]}
+	"services.[string].[string].replicas": {kind: "int", count: 2, examples: [3, 2]}
+	"services.[string].[string].volume": {kind: "string", count: 1, value: "pay-data"}
 	"monitors.(\\(team)-\\(k))": {kind: "struct", count: 2, keys: ["pay-db", "pay-web"], files: ["env/prod.cue"]}
-	"team": {kind: "string", value: "platform", type: "string | *\"platform\"", optional: true, files: ["svc/base.cue"]}
+	"team": {kind: "string", value: "platform", type: "string | *\"platform\"", optional: true}
 	// ...
 }
 ```
@@ -73,8 +73,9 @@ paths: {
   come from evaluation. `is` comes from the declarations, including the
   ones made through a pattern. A field with a lower `count` than its
   parent is missing from some of the parent's paths.
-- `files` is an inverted index: for each entry, the files that declare
-  it. To find a declaration, grep its last label in these files.
+- `files` is an inverted index, for structs only: the files that declare
+  each struct entry. To find the declaration of a field, grep its last
+  label in the files of its struct.
 
 Types and values come from evaluation, and files from syntax. If the KB
 does not evaluate, the index lists the `errors` and the declarations,

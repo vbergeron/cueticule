@@ -64,15 +64,25 @@ func TestIndexShape(t *testing.T) {
 		// the fields of a pattern are merged, with their types counted
 		`"services.[string].[string]": {kind: "struct", count: 2, keys: ["db", "web"], is: {"#ReplicatedDB": 1, "#WebApp": 1}, files: ["env/prod.cue", "svc/base.cue", "svc/pay.cue"]}`,
 		// values that differ give examples; a lower count means "not in all"
-		`"services.[string].[string].replicas": {kind: "int", count: 2, examples: [3, 2], files: ["env/prod.cue", "svc/pay.cue"]}`,
-		`"services.[string].[string].volume": {kind: "string", count: 1, value: "pay-data", files: ["svc/pay.cue"]}`,
+		`"services.[string].[string].replicas": {kind: "int", count: 2, examples: [3, 2]}`,
+		`"services.[string].[string].volume": {kind: "string", count: 1, value: "pay-data"}`,
 		// the fields a comprehension generates are merged under its label
 		`"monitors.(\\(team)-\\(k))": {kind: "struct", count: 2, keys: ["pay-db", "pay-web"], files: ["env/prod.cue"]}`,
 		// defaults and optional fields
-		`"team": {kind: "string", value: "platform", type: "string | *\"platform\"", optional: true, files: ["svc/base.cue"]}`,
+		`"team": {kind: "string", value: "platform", type: "string | *\"platform\"", optional: true}`,
 		// the taxonomy, both ways, and where each type is used
 		`"#Stateless": {files: ["base.cue"], embeds: ["#Workload"], embeddedBy: ["#WebApp", "#ReplicatedDB"], fields: {"name": "string", "replicas": "int & >=2"}, usedAt: {"services.[string].[string]": 2}}`,
 	)
+}
+
+// Only structs carry files: the inverted index of the KB's files.
+func TestIndexFilesOnStructsOnly(t *testing.T) {
+	for _, line := range strings.Split(indexText(t, kbDir), "\n") {
+		if strings.Contains(line, "files: [") && strings.Contains(line, "kind: ") &&
+			!strings.Contains(line, `kind: "struct"`) {
+			t.Errorf("a non-struct entry has files: %s", line)
+		}
+	}
 }
 
 func TestIndexShapes(t *testing.T) {
@@ -129,7 +139,7 @@ func TestIndexSize(t *testing.T) {
 func TestIndexQuotedLabel(t *testing.T) {
 	dir := writeKB(t, map[string]string{"a.cue": "package kb\n\"#A\": 1\n#A: {x: 1}\n"})
 	containsAll(t, indexText(t, dir),
-		`"\"#A\"": {kind: "int", value: 1, files: ["a.cue"]}`,
+		`"\"#A\"": {kind: "int", value: 1}`,
 		`"#A": {files: ["a.cue"], fields: {"x": "1"}}`,
 	)
 }
@@ -143,7 +153,7 @@ func TestIndexBrokenKB(t *testing.T) {
 	got := indexText(t, dir)
 	containsAll(t, got,
 		`errors: [`, `conflicting values`,
-		`"x.y": {files: ["a.cue", "b.cue"]}`,
+		`"x": {files: ["a.cue", "b.cue"]}`, `"x.y": {}`,
 	)
 	if v := cuecontext.New().CompileString(got); v.Validate(cue.Concrete(true)) != nil {
 		t.Errorf("index of a broken KB is not valid: %v", v.Validate())

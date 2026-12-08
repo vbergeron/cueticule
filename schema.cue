@@ -85,8 +85,9 @@ paths: [#Key]: #Path
 	// inferred marks paths merged because they look the same, not because
 	// of a pattern of the KB.
 	inferred?: true
-	// files lists the files that declare the path: grep its last label in
-	// them to find the declarations. CUE unifies them: several files can
-	// set the same path.
+	// files lists the files that declare the path, for structs only: it
+	// is an inverted index of the KB's files. To find the declarations of
+	// a field, grep its last label in the files of its struct. CUE unifies
+	// the declarations: several files can set the same path.
 	files?: [...#File]
 }

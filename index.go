@@ -852,12 +852,23 @@ func (s *shape) fields(count bool) []string {
 	if s.inferred {
 		parts = append(parts, "inferred: true")
 	}
-	if len(s.files) > 0 {
+	// The inverted index of files is kept for structs only: a field is
+	// found by a grep of its label in the files of its struct.
+	if len(s.files) > 0 && s.isStruct() {
 		files := append([]string(nil), s.files...)
 		sort.Strings(files)
 		parts = append(parts, "files: "+list(files))
 	}
 	return parts
+}
+
+// isStruct reports whether the entry is a struct. When the KB does not
+// evaluate, kinds are unknown: an entry with fields is a struct.
+func (s *shape) isStruct() bool {
+	if len(s.kinds) == 0 {
+		return len(s.kids) > 0
+	}
+	return contains(s.kinds, "struct")
 }
 
 func q(s string) string { return literal.String.Quote(s) }

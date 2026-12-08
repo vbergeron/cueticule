@@ -72,7 +72,7 @@ Each entry has some of these fields:
 | `is` | The definitions that the paths are declared as, with the number of paths for each. |
 | `optional`, `required` | The constraint on the field. |
 | `inferred` | The paths are merged because they look the same. The KB has no pattern for them. |
-| `files` | The files that declare the paths. |
+| `files` | The files that declare the paths. Only a struct has this field. |
 
 NOTE: If the `count` of a field is less than the `count` of its parent,
 some of the parent paths do not have this field.
@@ -94,7 +94,8 @@ them more than the text of one `.cue` file.
    grep '"services\.\[string\]\.\[string\]\.replicas"' /tmp/kbindex.cue
    ```
 
-2. Read the `files` field of the entry.
+2. Read the `files` field of the entry. If the path is not a struct, read
+   the `files` field of the nearest struct above it.
 3. Grep these files for the last label of the path, with line numbers:
 
    ```sh
