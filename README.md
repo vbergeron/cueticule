@@ -27,6 +27,7 @@ Or download a prebuilt binary for Linux x64 or macOS arm64 from the
 [releases page](https://github.com/vbergeron/cueticule/releases). Each
 release has a `cueticule_<tag>_linux_amd64.tar.gz` and a
 `cueticule_<tag>_darwin_arm64.tar.gz`, each with a `.sha256` checksum.
+The macOS binary is signed with a Developer ID and notarized by Apple.
 
 To give the skill to an agent, for example Claude Code in the repository that
 holds your KB:
