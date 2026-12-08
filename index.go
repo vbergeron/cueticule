@@ -1,10 +1,17 @@
 // The index subcommand writes an index of the KB for an agent, as CUE.
 //
-// The index has one line per path, so it can be read top to bottom, grepped,
-// and queried with "cueticule query". It merges two passes:
+// The index describes the shape of the KB, not each of its values:
+// siblings that share a shape (the fields of a pattern, the fields a
+// comprehension generates, or similar structs) are merged into one
+// [string] entry, with a count, some of their names, their types and the
+// files that declare them. An agent reads the index to learn how the KB is
+// organized and typed, then queries the KB for values and greps the files
+// that the index names.
 //
-//   - syntax (the second part of this file): where each path is declared,
-//     and which definitions each declaration is unified with. It always
+// The index merges two passes:
+//
+//   - syntax (the second part of this file): the files that declare each
+//     path, and the definitions each declaration is unified with. It always
 //     works, even on files that do not evaluate;
 //   - evaluation: the effective kind and value of each path, including the
 //     fields that definitions, patterns and comprehensions add.
@@ -18,6 +25,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"cuelang.org/go/cue"
@@ -31,6 +39,13 @@ import (
 
 //go:embed schema.cue
 var schema string
+
+// Limits of the index, to keep it short.
+const (
+	maxKeys     = 8 // names listed for a merged entry
+	maxExamples = 3 // distinct values listed when they differ
+	minSimilar  = 3 // similar sibling structs merged without a pattern
+)
 
 func runIndex(args []string) int {
 	fs := flag.NewFlagSet("index", flag.ExitOnError)
@@ -85,64 +100,94 @@ func runIndex(args []string) int {
 	return 0
 }
 
-// entry is one line of paths.
-type entry struct {
-	segs     []string
-	kind     string // evaluated kind, or the syntactic one if not evaluated
+// node is one path of the KB, as evaluation and syntax describe it.
+type node struct {
+	seg      string
+	kind     string // evaluated kind, or "let"
 	value    string // final value as CUE, when concrete and short
 	typ      string // constraint, when it says more than value
 	is       []string
-	via      string
+	files    []string
 	optional bool
 	required bool
-	guard    []string
-	at       []site
+	declared bool   // a file declares this path itself
+	wild     string // sPattern for [..], sDynamic for (..), else ""
+	kids     []*node
+	byName   map[string]*node
+}
+
+func (n *node) child(seg string) *node {
+	if c, ok := n.byName[seg]; ok {
+		return c
+	}
+	if n.byName == nil {
+		n.byName = map[string]*node{}
+	}
+	c := &node{seg: seg}
+	switch {
+	case strings.HasPrefix(seg, "["):
+		c.wild = sPattern
+	case strings.HasPrefix(seg, "("):
+		c.wild = sDynamic
+	}
+	n.byName[seg] = c
+	n.kids = append(n.kids, c)
+	return c
+}
+
+func (n *node) at(segs []string) *node {
+	for _, s := range segs {
+		n = n.child(s)
+	}
+	return n
 }
 
 // def is one line of defs.
 type def struct {
 	name       string
-	at         []string
+	files      []string
 	embeds     []string
 	embeddedBy []string
 	fields     [][2]string // relative path, type
-	instances  []string
 }
 
 type index struct {
 	pkg     string
-	files   []string
-	byFile  map[string][]string
-	imports map[string][]string
+	imports map[string][]string // import path → files
 	impOrd  []string
 	errors  []string
 
 	defs     map[string]*def
 	defOrder []string
-	entries  map[string]*entry
-	tree     *trie
+	root     *node
+	shape    *shape
 	maxDepth int // paths deeper than this are not written (0: no limit)
 }
 
 func buildIndex(kf *kbFiles, maxDepth int) *index {
 	ix := &index{
-		pkg:     kf.pkg,
-		byFile:  map[string][]string{},
-		defs:    map[string]*def{},
-		entries: map[string]*entry{},
-		tree:    &trie{},
+		pkg:      kf.pkg,
+		imports:  map[string][]string{},
+		defs:     map[string]*def{},
+		root:     &node{},
+		maxDepth: maxDepth,
 	}
 	ix.errors = append(ix.errors, kf.parseErrs...)
 
 	sx := newSyntaxIndex()
 	for _, p := range kf.files {
-		ix.files = append(ix.files, p.rel)
 		sx.file(p.rel, p.f)
 	}
-	ix.imports, ix.impOrd = sx.imports, sx.impOrd
+	for _, p := range sx.impOrd {
+		ix.impOrd = append(ix.impOrd, p)
+		for _, loc := range sx.imports[p] {
+			ix.imports[p] = addUnique(ix.imports[p], fileOf(loc))
+		}
+	}
 
+	ctx := cuecontext.New()
 	if len(kf.parseErrs) == 0 {
-		v, err := kf.eval(cuecontext.New())
+		v, err := kf.eval(ctx)
 		if err != nil {
 			ix.errors = append(ix.errors, errorLines(err, kf)...)
 		} else {
@@ -151,7 +196,9 @@ func buildIndex(kf *kbFiles, maxDepth int) *index {
 		}
 	}
 	ix.merge(sx)
-	ix.maxDepth = maxDepth
+	sh := &shaper{ctx: ctx}
+	sh.inherit(ix.root)
+	ix.shape = sh.shape(ix.root, 0)
 	return ix
 }
 
@@ -197,13 +244,13 @@ func (ev *evaluator) walk(v cue.Value, segs []string) {
 			ev.def(sub[0], fv)
 			continue
 		}
-		e := ev.ix.entry(sub)
-		describe(e, fv)
+		n := ev.ix.root.at(sub)
+		describe(n, fv)
 		switch sel.ConstraintType() {
 		case cue.OptionalConstraint:
-			e.optional = true
+			n.optional = true
 		case cue.RequiredConstraint:
-			e.required = true
+			n.required = true
 		}
 		if fv.IncompleteKind() == cue.StructKind {
 			ev.walk(fv, sub)
@@ -211,10 +258,10 @@ func (ev *evaluator) walk(v cue.Value, segs []string) {
 	}
 }
 
-// describe sets the kind, value and type of e from the evaluated value v.
-func describe(e *entry, v cue.Value) {
+// describe sets the kind, value and type of n from the evaluated value v.
+func describe(n *node, v cue.Value) {
 	k := v.IncompleteKind()
-	e.kind = k.String()
+	n.kind = k.String()
 	if k == cue.StructKind {
 		return
 	}
@@ -225,12 +272,12 @@ func describe(e *entry, v cue.Value) {
 	}
 	if val.IsConcrete() {
 		if s := exprString(val.Syntax(cue.Final())); s != "" && !strings.Contains(s, "\n") && len(s) <= maxSummary {
-			e.value = s
+			n.value = s
 		}
 	}
 	if !v.IsConcrete() || hasDefault {
-		if t := oneLine(v.Syntax()); t != e.value {
-			e.typ = t
+		if t := oneLine(v.Syntax()); t != n.value {
+			n.typ = t
 		}
 	}
 }
@@ -304,18 +351,7 @@ func oneLine(n ast.Node) string {
 }
 
 // ---------------------------------------------------------------------------
-// Merge
-
-func (ix *index) entry(segs []string) *entry {
-	k := key(segs)
-	e, ok := ix.entries[k]
-	if !ok {
-		e = &entry{segs: segs}
-		ix.entries[k] = e
-		ix.tree.insert(segs)
-	}
-	return e
-}
+// Merge of the two passes
 
 func (ix *index) def(name string) *def {
 	d, ok := ix.defs[name]
@@ -344,99 +380,38 @@ func (ix *index) merge(sx *syntaxIndex) {
 
 	for _, k := range sx.order {
 		dc := sx.decls[k]
-		segs := dc.segs
-		file := func(s site) string { return s.loc[:strings.LastIndex(s.loc, ":")] }
-
-		if isDef(segs[0]) {
-			if len(segs) == 1 {
-				d := ix.def(segs[0])
+		if isDef(dc.segs[0]) {
+			if len(dc.segs) == 1 {
+				d := ix.def(dc.segs[0])
 				for _, s := range dc.sites {
-					d.at = append(d.at, s.loc)
-					ix.addFile(file(s), segs[0])
+					d.files = addUnique(d.files, fileOf(s.loc))
 				}
 				d.embeds = dc.is
 			}
 			continue // fields of definitions are listed in defs
 		}
-		e := ix.entry(segs)
-		if e.kind == "" && dc.kind != sField {
-			e.kind = dc.kind
+		n := ix.root.at(dc.segs)
+		if n.kind == "" && dc.kind == sLet {
+			n.kind = sLet
 		}
-		e.at = append(e.at, dc.sites...)
-		e.is = dc.is
-		e.optional = e.optional || dc.optional
-		e.required = e.required || dc.required
-		e.guard = dc.conditions
-		top := segs
-		if len(top) > 2 {
-			top = top[:2]
-		}
+		n.declared = true
 		for _, s := range dc.sites {
-			ix.addFile(file(s), key(top))
+			n.files = addUnique(n.files, fileOf(s.loc))
 		}
-	}
-
-	// via: where a path with no declaration of its own comes from.
-	var generators []*entry
-	for _, e := range ix.entries {
-		if len(e.at) > 0 && hasWildcard(e.segs) {
-			generators = append(generators, e)
+		for _, d := range dc.is {
+			n.is = addUnique(n.is, d)
 		}
-	}
-	for k, e := range ix.entries {
-		if len(e.at) > 0 {
-			continue
-		}
-		if hasWildcard(e.segs) {
-			// A pattern that evaluation copied from a parent pattern onto
-			// one of its instances: the parent pattern already says it.
-			delete(ix.entries, k)
-			continue
-		}
-		for _, g := range generators {
-			if matches(g.segs, e.segs) {
-				e.via = key(g.segs)
-				break
-			}
-		}
-		if e.via == "" {
-			e.via = ix.viaDef(e.segs, sx)
-		}
+		n.optional = n.optional || dc.optional
+		n.required = n.required || dc.required
 	}
 
 	// Reverse edges of the taxonomy.
 	for _, name := range ix.defOrder {
 		for _, em := range ix.defs[name].embeds {
-			if p, ok := ix.defs[em]; ok && !contains(p.embeddedBy, name) {
-				p.embeddedBy = append(p.embeddedBy, name)
+			if p, ok := ix.defs[em]; ok {
+				p.embeddedBy = addUnique(p.embeddedBy, name)
 			}
 		}
-	}
-	for _, k := range ix.keys(0) {
-		e := ix.entries[k]
-		if hasWildcard(e.segs) {
-			continue
-		}
-		for _, name := range ix.ancestors(e.is) {
-			ix.defs[name].instances = append(ix.defs[name].instances, k)
-		}
-	}
-}
-
-// keys lists the paths in tree order, up to depth labels (0: all).
-func (ix *index) keys(depth int) []string {
-	var out []string
-	for _, k := range ix.tree.keys() {
-		if e, ok := ix.entries[k]; ok && (depth == 0 || len(e.segs) <= depth) {
-			out = append(out, k)
-		}
-	}
-	return out
-}
-
-func (ix *index) addFile(file, k string) {
-	if !contains(ix.byFile[file], k) {
-		ix.byFile[file] = append(ix.byFile[file], k)
 	}
 }
 
@@ -459,103 +434,319 @@ func (ix *index) ancestors(names []string) []string {
 	return out
 }
 
-// viaDef finds the definition field that declares segs: the nearest
-// ancestor declared as a definition D, with D's field at the rest of the path.
-func (ix *index) viaDef(segs []string, sx *syntaxIndex) string {
-	for i := len(segs) - 1; i > 0; i-- {
-		anc, ok := ix.entries[key(segs[:i])]
-		if !ok {
+func fileOf(loc string) string { return loc[:strings.LastIndex(loc, ":")] }
+
+func addUnique(xs []string, x string) []string {
+	if contains(xs, x) {
+		return xs
+	}
+	return append(xs, x)
+}
+
+// ---------------------------------------------------------------------------
+// Shape: merge siblings that share a shape
+
+// shape is one entry of paths: one path, or several merged ones.
+type shape struct {
+	seg      string
+	count    int      // paths it stands for
+	kinds    []string // evaluated kinds, in first-seen order
+	values   []string // distinct values, up to maxExamples+1
+	valued   int      // paths that have a value
+	typ      string
+	typed    int  // paths that have typ
+	mixedTyp bool // the paths have different types
+	is       map[string]int
+	isOrder  []string
+	files    []string
+	keys     []string // names of the merged paths, up to maxKeys
+	optional bool
+	required bool
+	inferred bool // merged because similar, not because of a pattern
+	kids     []*shape
+}
+
+type shaper struct{ ctx *cue.Context }
+
+// shape returns the shape of n. depth is the number of labels above n.
+func (sh *shaper) shape(n *node, depth int) *shape {
+	s := &shape{seg: n.seg, count: 1, typ: n.typ, files: append([]string(nil), n.files...),
+		optional: n.optional, required: n.required, is: map[string]int{}}
+	if n.typ != "" {
+		s.typed = 1
+	}
+	if n.kind != "" {
+		s.kinds = []string{n.kind}
+	}
+	if n.value != "" {
+		s.values, s.valued = []string{n.value}, 1
+	}
+	for _, d := range n.is {
+		s.addIs(d, 1)
+	}
+
+	kids := make([]*shape, len(n.kids))
+	for i, c := range n.kids {
+		kids[i] = sh.shape(c, depth+1)
+	}
+
+	// Assign the regular fields to the pattern or the comprehension that
+	// covers them.
+	owner := make([]int, len(n.kids)) // index of the wild kid, or -1
+	members := map[int][]int{}
+	for i, c := range n.kids {
+		owner[i] = -1
+		if c.wild != "" || isDef(c.seg) || strings.HasPrefix(c.seg, "_") {
 			continue
 		}
-		for _, d := range ix.ancestors(anc.is) {
-			k := key(append([]string{d}, segs[i:]...))
-			if _, ok := sx.decls[k]; ok {
-				return k
+		for j, p := range n.kids {
+			if p.wild == sPattern && sh.matches(p.seg, c.seg) {
+				owner[i] = j
+				break
+			}
+		}
+		if owner[i] < 0 && !c.declared {
+			for j, p := range n.kids {
+				if p.wild == sDynamic {
+					owner[i] = j
+					break
+				}
+			}
+		}
+		if owner[i] >= 0 {
+			members[owner[i]] = append(members[owner[i]], i)
+		}
+	}
+
+	// Merge similar structs that no pattern covers.
+	var loose []int
+	for i, c := range n.kids {
+		if owner[i] < 0 && c.wild == "" && !isDef(c.seg) && len(kids[i].kids) > 0 {
+			loose = append(loose, i)
+		}
+	}
+	inferred := -1
+	if depth > 0 && len(loose) >= minSimilar && similar(kids, loose) {
+		inferred = loose[0]
+		for _, i := range loose {
+			owner[i] = inferred
+		}
+		members[inferred] = loose
+	}
+
+	for i := range n.kids {
+		switch {
+		case n.kids[i].wild != "":
+			m := kids[i].template()
+			for _, j := range members[i] {
+				m.absorb(kids[j], segName(n.kids[j].seg))
+			}
+			s.kids = append(s.kids, m)
+		case i == inferred:
+			m := &shape{seg: "[string]", is: map[string]int{}, inferred: true}
+			for _, j := range members[i] {
+				m.absorb(kids[j], segName(n.kids[j].seg))
+			}
+			s.kids = append(s.kids, m)
+		case owner[i] < 0:
+			s.kids = append(s.kids, kids[i])
+		}
+	}
+	return s
+}
+
+// inherit gives each field the definitions that the patterns matching it
+// are declared as, at every level: with services: [string]: [string]: #S,
+// each service is a #S, and so is the copy of the inner pattern that
+// evaluation makes for each team.
+func (sh *shaper) inherit(n *node) {
+	for _, p := range n.kids {
+		if p.wild != sPattern {
+			continue
+		}
+		for _, r := range n.kids {
+			if r.wild == "" && sh.matches(p.seg, r.seg) {
+				sh.apply(r, p)
 			}
 		}
 	}
-	return ""
+	for _, c := range n.kids {
+		sh.inherit(c)
+	}
 }
 
-func hasWildcard(segs []string) bool {
-	for _, s := range segs {
-		if isWildcard(s) {
-			return true
+// apply gives r, a field that pattern p covers, the definitions of p and of
+// its sub-fields.
+func (sh *shaper) apply(r, p *node) {
+	for _, d := range p.is {
+		r.is = addUnique(r.is, d)
+	}
+	for _, pk := range p.kids {
+		for _, rk := range r.kids {
+			switch {
+			case rk.seg == pk.seg:
+				sh.apply(rk, pk)
+			case pk.wild == sPattern && rk.wild == "" && sh.matches(pk.seg, rk.seg):
+				sh.apply(rk, pk)
+			}
 		}
 	}
-	return false
 }
 
-func isWildcard(s string) bool { return strings.HasPrefix(s, "[") || strings.HasPrefix(s, "(") }
-
-// matches reports whether pattern path p covers path q: same length, and
-// each segment equal or a wildcard ([pattern] or (dynamic label)).
-func matches(p, q []string) bool {
-	if len(p) != len(q) {
-		return false
-	}
-	for i := range p {
-		if p[i] != q[i] && !(isWildcard(p[i]) && !isDef(q[i])) {
-			return false
+// segName returns the name a segment stands for: "pay-db" for "\"pay-db\"".
+func segName(seg string) string {
+	if strings.HasPrefix(seg, `"`) {
+		if u, err := literal.Unquote(seg); err == nil {
+			return u
 		}
 	}
-	return true
+	return seg
 }
 
-// trie keeps paths in first-seen order, grouped under their parents.
-type trie struct {
-	order []string
-	kids  map[string]*trie
-	set   bool
+// matches reports whether the label seg satisfies the pattern [expr].
+func (sh *shaper) matches(pattern, seg string) bool {
+	expr := pattern[1 : len(pattern)-1]
+	if expr == "…" {
+		return true
+	}
+	name := segName(seg)
+	p := sh.ctx.CompileString(expr)
+	return p.Err() == nil && p.Unify(sh.ctx.Encode(name)).Err() == nil
 }
 
-func (t *trie) insert(segs []string) {
-	n := t
-	for _, s := range segs {
-		if n.kids == nil {
-			n.kids = map[string]*trie{}
+// similar reports whether the structs at idx have mostly the same fields:
+// on average, each has at least half of all the fields seen.
+func similar(kids []*shape, idx []int) bool {
+	all := map[string]bool{}
+	for _, i := range idx {
+		for _, c := range kids[i].kids {
+			all[c.seg] = true
 		}
-		c, ok := n.kids[s]
-		if !ok {
-			c = &trie{}
-			n.kids[s] = c
-			n.order = append(n.order, s)
-		}
-		n = c
 	}
-	n.set = true
+	total := 0.0
+	for _, i := range idx {
+		total += float64(len(kids[i].kids)) / float64(len(all))
+	}
+	return total/float64(len(idx)) >= 0.5
 }
 
-func (t *trie) keys() []string {
-	var out []string
-	var walk func(n *trie, path []string)
-	walk = func(n *trie, path []string) {
-		if n.set {
-			out = append(out, key(path))
-		}
-		for _, s := range n.order {
-			walk(n.kids[s], extend(path, s))
+// template is a copy of a pattern's shape that stands for no path yet.
+func (s *shape) template() *shape {
+	t := &shape{seg: s.seg, kinds: s.kinds, typ: s.typ, mixedTyp: s.mixedTyp,
+		files: append([]string(nil), s.files...), is: map[string]int{},
+		optional: s.optional, required: s.required, inferred: s.inferred}
+	for _, c := range s.kids {
+		t.kids = append(t.kids, c.template())
+	}
+	return t
+}
+
+// absorb merges the shape of the path named name into s.
+func (s *shape) absorb(o *shape, name string) {
+	if name != "" && len(s.keys) < maxKeys && !contains(s.keys, name) {
+		s.keys = append(s.keys, name)
+	}
+	s.merge(o)
+}
+
+func (s *shape) merge(o *shape) {
+	s.count += o.count
+	for _, k := range o.kinds {
+		s.kinds = addUnique(s.kinds, k)
+	}
+	for _, v := range o.values {
+		if len(s.values) <= maxExamples {
+			s.values = addUnique(s.values, v)
 		}
 	}
-	walk(t, nil)
-	return out
+	s.valued += o.valued
+	switch {
+	case o.typ == "":
+	case s.typ == "":
+		s.typ = o.typ
+	case s.typ != o.typ:
+		s.mixedTyp = true
+	}
+	s.typed += o.typed
+	s.mixedTyp = s.mixedTyp || o.mixedTyp
+	for _, d := range o.isOrder {
+		s.addIs(d, o.is[d])
+	}
+	for _, f := range o.files {
+		s.files = addUnique(s.files, f)
+	}
+	for _, k := range o.keys {
+		if len(s.keys) < maxKeys {
+			s.keys = addUnique(s.keys, k)
+		}
+	}
+	s.optional = s.optional || o.optional
+	s.required = s.required || o.required
+	for _, oc := range o.kids {
+		var sc *shape
+		for _, c := range s.kids {
+			if c.seg == oc.seg {
+				sc = c
+				break
+			}
+		}
+		if sc == nil {
+			sc = oc.template()
+			s.kids = append(s.kids, sc)
+		}
+		sc.merge(oc)
+	}
+}
+
+func (s *shape) addIs(d string, n int) {
+	if _, ok := s.is[d]; !ok {
+		s.isOrder = append(s.isOrder, d)
+	}
+	s.is[d] += n
 }
 
 // ---------------------------------------------------------------------------
 // Output
 
 func (ix *index) cue(cuePkg string) string {
+	type line struct {
+		key   string
+		s     *shape
+		count bool // write the count: the path is merged or under a merged one
+	}
+	var lines []line
+	usedAt := map[string]map[string]int{}
+	usedOrd := map[string][]string{}
+	var walk func(s *shape, path []string)
+	walk = func(s *shape, path []string) {
+		for _, c := range s.kids {
+			p := extend(path, c.seg)
+			k := key(p)
+			if ix.maxDepth == 0 || len(p) <= ix.maxDepth {
+				lines = append(lines, line{k, c, s.count != 1 || c.count != 1})
+			}
+			for _, d := range c.isOrder {
+				for _, a := range ix.ancestors([]string{d}) {
+					if usedAt[a] == nil {
+						usedAt[a] = map[string]int{}
+					}
+					if _, ok := usedAt[a][k]; !ok {
+						usedOrd[a] = append(usedOrd[a], k)
+					}
+					usedAt[a][k] += c.is[d]
+				}
+			}
+			walk(c, p)
+		}
+	}
+	walk(ix.shape, nil)
+
 	var b strings.Builder
 	b.WriteString(strings.Replace(schema, "package kbindex", "package "+cuePkg, 1))
 	b.WriteString("\n// ---------------------------------------------------------------------------\n")
 	b.WriteString("// Data\n\n")
 
 	fmt.Fprintf(&b, "pkg: %s\n", q(ix.pkg))
-	b.WriteString("files: {\n")
-	for _, f := range ix.files {
-		fmt.Fprintf(&b, "\t%s: %s\n", q(f), list(ix.byFile[f]))
-	}
-	b.WriteString("}\n")
 	if len(ix.impOrd) > 0 {
 		b.WriteString("imports: {\n")
 		for _, p := range ix.impOrd {
@@ -575,8 +766,8 @@ func (ix *index) cue(cuePkg string) string {
 	for _, name := range ix.defOrder {
 		d := ix.defs[name]
 		var parts []string
-		if len(d.at) > 0 {
-			parts = append(parts, "at: "+list(d.at))
+		if len(d.files) > 0 {
+			parts = append(parts, "files: "+list(d.files))
 		}
 		if len(d.embeds) > 0 {
 			parts = append(parts, "embeds: "+list(d.embeds))
@@ -591,62 +782,93 @@ func (ix *index) cue(cuePkg string) string {
 			}
 			parts = append(parts, "fields: {"+strings.Join(fs, ", ")+"}")
 		}
-		if len(d.instances) > 0 {
-			parts = append(parts, "instances: "+list(d.instances))
+		if len(usedOrd[name]) > 0 {
+			var us []string
+			for _, k := range usedOrd[name] {
+				us = append(us, fmt.Sprintf("%s: %d", q(k), usedAt[name][k]))
+			}
+			parts = append(parts, "usedAt: {"+strings.Join(us, ", ")+"}")
 		}
 		fmt.Fprintf(&b, "\t%s: {%s}\n", q(name), strings.Join(parts, ", "))
 	}
 	b.WriteString("}\n")
 
 	b.WriteString("paths: {\n")
-	for _, k := range ix.keys(ix.maxDepth) {
-		e := ix.entries[k]
-		var parts []string
-		if e.kind != "" {
-			parts = append(parts, "kind: "+q(e.kind))
-		}
-		if e.value != "" {
-			parts = append(parts, "value: "+e.value)
-		}
-		if e.typ != "" {
-			parts = append(parts, "type: "+q(e.typ))
-		}
-		if len(e.is) > 0 {
-			parts = append(parts, "is: "+list(e.is))
-		}
-		if e.via != "" {
-			parts = append(parts, "via: "+q(e.via))
-		}
-		if e.optional {
-			parts = append(parts, "optional: true")
-		}
-		if e.required {
-			parts = append(parts, "required: true")
-		}
-		if len(e.guard) > 0 {
-			parts = append(parts, "guard: "+list(e.guard))
-		}
-		if len(e.at) > 0 {
-			var locs []string
-			var exprs []string
-			for _, s := range e.at {
-				if i := indexOf(locs, s.loc); i >= 0 {
-					exprs[i] += " & " + s.expr
-					continue
-				}
-				locs = append(locs, s.loc)
-				exprs = append(exprs, s.expr)
-			}
-			var as []string
-			for i := range locs {
-				as = append(as, q(locs[i])+": "+q(exprs[i]))
-			}
-			parts = append(parts, "at: {"+strings.Join(as, ", ")+"}")
-		}
-		fmt.Fprintf(&b, "\t%s: {%s}\n", q(k), strings.Join(parts, ", "))
+	for _, l := range lines {
+		fmt.Fprintf(&b, "\t%s: {%s}\n", q(l.key), strings.Join(l.s.fields(l.count), ", "))
 	}
 	b.WriteString("}\n")
 	return b.String()
+}
+
+// fields writes the fields of one entry of paths.
+func (s *shape) fields(count bool) []string {
+	var parts []string
+	if len(s.kinds) > 0 {
+		parts = append(parts, "kind: "+q(strings.Join(s.kinds, " | ")))
+	}
+	if count {
+		parts = append(parts, fmt.Sprintf("count: %d", s.count))
+	}
+	if len(s.keys) > 0 {
+		parts = append(parts, "keys: "+list(s.keys))
+	}
+	switch {
+	case len(s.values) == 1 && s.valued == s.count:
+		parts = append(parts, "value: "+s.values[0])
+	case len(s.values) > 0:
+		ex := s.values
+		if len(ex) > maxExamples {
+			ex = ex[:maxExamples]
+		}
+		parts = append(parts, "examples: ["+strings.Join(ex, ", ")+"]")
+	}
+	if s.typ != "" && !s.mixedTyp && s.typed == s.count {
+		parts = append(parts, "type: "+q(s.typ))
+	}
+	if len(s.isOrder) > 0 {
+		all := true
+		for _, d := range s.isOrder {
+			all = all && s.is[d] == s.count
+		}
+		if all {
+			parts = append(parts, "is: "+list(s.isOrder))
+		} else {
+			order := append([]string(nil), s.isOrder...)
+			sort.SliceStable(order, func(i, j int) bool { return s.is[order[i]] > s.is[order[j]] })
+			var is []string
+			for _, d := range order {
+				is = append(is, fmt.Sprintf("%s: %d", q(d), s.is[d]))
+			}
+			parts = append(parts, "is: {"+strings.Join(is, ", ")+"}")
+		}
+	}
+	if s.optional {
+		parts = append(parts, "optional: true")
+	}
+	if s.required {
+		parts = append(parts, "required: true")
+	}
+	if s.inferred {
+		parts = append(parts, "inferred: true")
+	}
+	// The inverted index of files is kept for structs only: a field is
+	// found by a grep of its label in the files of its struct.
+	if len(s.files) > 0 && s.isStruct() {
+		files := append([]string(nil), s.files...)
+		sort.Strings(files)
+		parts = append(parts, "files: "+list(files))
+	}
+	return parts
+}
+
+// isStruct reports whether the entry is a struct. When the KB does not
+// evaluate, kinds are unknown: an entry with fields is a struct.
+func (s *shape) isStruct() bool {
+	if len(s.kinds) == 0 {
+		return len(s.kids) > 0
+	}
+	return contains(s.kinds, "struct")
 }
 
 func q(s string) string { return literal.String.Quote(s) }
@@ -659,7 +881,6 @@ func list(xs []string) string {
 	return "[" + strings.Join(qs, ", ") + "]"
 }
 
-// ---------------------------------------------------------------------------
 // Syntax pass: where each path of the KB is declared. It reads the syntax
 // trees only, so it works on files that do not evaluate. It keys every
 // declaration by the same path as the evaluation pass, so the two merge.
@@ -677,19 +898,17 @@ const (
 
 // site is one declaration of a path.
 type site struct {
-	loc  string // file:line, or file:start-end for a definition
-	expr string // one-line summary of the declared value
+	loc string // file:line
 }
 
 // decl gathers the declarations of one path.
 type decl struct {
-	segs       []string
-	kind       string
-	sites      []site
-	is         []string // definitions the declared value is unified with
-	optional   bool
-	required   bool
-	conditions []string // locs of the comprehensions that guard it
+	segs     []string
+	kind     string
+	sites    []site
+	is       []string // definitions the declared value is unified with
+	optional bool
+	required bool
 }
 
 type syntaxIndex struct {
@@ -698,8 +917,7 @@ type syntaxIndex struct {
 	imports map[string][]string // import path → locs
 	impOrd  []string
 
-	rel   string   // current file
-	guard []string // enclosing comprehensions
+	rel string // current file
 }
 
 func newSyntaxIndex() *syntaxIndex {
@@ -742,15 +960,13 @@ func (ix *syntaxIndex) decls_(path []string, decls []ast.Decl) {
 				ix.decls_(path, s.Elts)
 			}
 		case *ast.Comprehension:
-			ix.guard = append(ix.guard, ix.loc(d.Pos()))
 			for _, s := range structsOf(d.Value) {
 				ix.decls_(path, s.Elts)
 			}
-			ix.guard = ix.guard[:len(ix.guard)-1]
 		case *ast.LetClause:
 			sub := extend(path, d.Ident.Name)
 			dc := ix.get(sub, sLet)
-			dc.sites = append(dc.sites, site{ix.loc(d.Pos()), summarize(d.Expr)})
+			dc.sites = append(dc.sites, site{ix.loc(d.Pos())})
 		}
 	}
 }
@@ -760,11 +976,7 @@ func (ix *syntaxIndex) field(path []string, f *ast.Field) {
 	sub := extend(path, seg)
 	d := ix.get(sub, kind)
 
-	loc := ix.loc(f.Pos())
-	if kind == sDef && f.End().Line() > f.Pos().Line() {
-		loc = fmt.Sprintf("%s-%d", loc, f.End().Line())
-	}
-	d.sites = append(d.sites, site{loc, summarize(f.Value)})
+	d.sites = append(d.sites, site{ix.loc(f.Pos())})
 	for _, e := range embedsOf(f.Value) {
 		if !contains(d.is, e) {
 			d.is = append(d.is, e)
@@ -775,11 +987,6 @@ func (ix *syntaxIndex) field(path []string, f *ast.Field) {
 		d.optional = true
 	case token.NOT:
 		d.required = true
-	}
-	for _, g := range ix.guard {
-		if !contains(d.conditions, g) {
-			d.conditions = append(d.conditions, g)
-		}
 	}
 
 	for _, s := range structsOf(f.Value) {

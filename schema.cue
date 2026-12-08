@@ -8,32 +8,28 @@
 //
 // Every entry is on one line, so grep works too:
 //
-//	grep '"services\.pay\.' kbindex.cue
+//	grep '"services\.' kbindex.cue
 //
 // This file is also CUE: the definitions below are its schema, the data
 // follows them, "cue vet -c" checks it, and "cueticule query" queries it:
 //
-//	cueticule query kbindex.cue 'defs: "#Workload": instances: _'
+//	cueticule query kbindex.cue 'defs: "#Workload": usedAt: _'
 package kbindex
-
-// Loc is a source position in the KB: "file:line", or "file:start-end".
-#Loc: =~"^.+:[0-9]+(-[0-9]+)?$"
 
 // Key is a path of the KB in CUE syntax, as a query term would write it:
 // services.pay."x-legacy".#Def. Two kinds of segments are not plain labels:
-// [string] (or any [pattern]) is a pattern constraint, applying to every
-// field at that level, and (expr) is a label computed by a comprehension.
+// [string] (or any [pattern]) stands for all the fields at that level that
+// share a shape, and (expr) for the labels that a comprehension computes.
 #Key: string
+
+// File is a file of the KB, relative to its root.
+#File: string
 
 // pkg is the name of the indexed CUE package.
 pkg: string
 
-// files maps each file of the KB, relative to its root, to the paths it
-// declares, cut at two labels: open these files to edit those paths.
-files: [string]: [...#Key]
-
-// imports maps each imported package to where it is imported.
-imports?: [string]: [...#Loc]
+// imports maps each imported package to the files that import it.
+imports?: [string]: [...#File]
 
 // errors lists why the KB does not parse or evaluate. When present, paths
 // only holds what is declared: no kind, value or type.
@@ -42,12 +38,12 @@ errors?: [...string]
 // defs are the definitions of the KB: its types.
 defs: [#Key]: #Def
 
-// paths lists every path of the KB's data, parents before children.
+// paths is the shape of the KB's data, parents before children.
 paths: [#Key]: #Path
 
 #Def: {
-	// at is where the definition is declared.
-	at?: [...#Loc]
+	// files lists the files that declare the definition.
+	files?: [...#File]
 	// embeds lists the definitions it is built from (its parents), and
 	// embeddedBy those built from it (its children): the taxonomy.
 	embeds?: [...#Key]
@@ -55,31 +51,43 @@ paths: [#Key]: #Path
 	// fields are the fields of the definition once expanded, with what
 	// they accept. A ? marks an optional field.
 	fields?: [string]: string
-	// instances lists the data paths declared as this definition or as one
-	// built from it.
-	instances?: [...#Key]
+	// usedAt maps each entry of paths that is this definition, or one
+	// built from it, to the number of paths it stands for.
+	usedAt?: [#Key]: int
 }
 
+// Path is one path of the KB, or several merged into one entry: the fields
+// of a pattern ([string], [=~"^a"]), the fields a comprehension generates
+// ((expr)), or sibling structs with mostly the same fields (inferred).
 #Path: {
-	// kind is the evaluated kind: struct, list, string, int, bool, ...
+	// kind is the evaluated kind: struct, list, string, int, bool, ... For
+	// merged paths, the kinds they have, joined with |.
 	kind?: string
-	// value is the final value, when it is concrete and short.
+	// count is the number of paths the entry stands for. It is written
+	// for merged entries and their fields: a field with a lower count than
+	// its parent is missing from some of the parent's paths.
+	count?: int
+	// keys lists some names of the merged paths: grep them in files.
+	keys?: [...string]
+	// value is the final value, when it is concrete, short, and the same
+	// for all the paths of the entry.
 	value?: _
+	// examples lists some of the values when they differ.
+	examples?: [...]
 	// type is the constraint on the value, when it says more than value:
 	// "string | *\"a\"" for a default, "int & >=1" for an open value.
 	type?: string
-	// is lists the definitions the path is declared as.
-	is?: [...#Key]
-	// via is where a path with no declaration of its own comes from: the
-	// pattern or comprehension that generates it, or the definition field
-	// that declares it.
-	via?: #Key
+	// is lists the definitions the path is declared as. For merged paths,
+	// it maps each definition to the number of paths declared as it.
+	is?: [...#Key] | {[#Key]: int}
 	optional?: true
 	required?: true
-	// guard lists the comprehensions (for, if) that the declaration is
-	// in: the path exists only when they produce it.
-	guard?: [...#Loc]
-	// at maps each declaration of the path to the value declared there.
-	// CUE unifies them: several files can set the same path.
-	at?: [#Loc]: string
+	// inferred marks paths merged because they look the same, not because
+	// of a pattern of the KB.
+	inferred?: true
+	// files lists the files that declare the path, for structs only: it
+	// is an inverted index of the KB's files. To find the declarations of
+	// a field, grep its last label in the files of its struct. CUE unifies
+	// the declarations: several files can set the same path.
+	files?: [...#File]
 }
