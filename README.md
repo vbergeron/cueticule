@@ -23,6 +23,25 @@ instructions for agents, which are also a ready-made agent skill.
 go install github.com/vbergeron/cueticule@latest
 ```
 
+Or install a prebuilt binary from the latest
+[release](https://github.com/vbergeron/cueticule/releases), on Linux x64:
+
+```sh
+curl -sSfL https://github.com/vbergeron/cueticule/releases/latest/download/cueticule_linux_amd64.tar.gz \
+  | tar -xz --strip-components=1 cueticule_linux_amd64/cueticule
+sudo mv cueticule /usr/local/bin/
+```
+
+or on macOS arm64:
+
+```sh
+curl -sSfL https://github.com/vbergeron/cueticule/releases/latest/download/cueticule_darwin_arm64.tar.gz \
+  | tar -xz --strip-components=1 cueticule_darwin_arm64/cueticule
+sudo mv cueticule /usr/local/bin/
+```
+
+Each archive has a `.sha256` checksum next to it on the release.
+
 To give the skill to an agent, for example Claude Code in the repository that
 holds your KB:
 
