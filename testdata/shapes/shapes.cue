@@ -34,3 +34,7 @@ workers: [N=string]: (#App | #Job) & {name: N}
 workers: front: port: 8080
 workers: backup: schedule: "@daily"
 workers: report: schedule: "@weekly"
+
+// A value computed from a pattern's label.
+queues: [Q=string]: {id: "queue-\(Q)", dlq: "\(Q).dead"}
+queues: orders: {}

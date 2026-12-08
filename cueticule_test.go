@@ -63,7 +63,7 @@ func TestIndexSatisfiesItsSchema(t *testing.T) {
 func TestIndexShape(t *testing.T) {
 	containsAll(t, indexText(t, kbDir),
 		// the fields of a pattern are merged, with their types counted
-		`"services.[string].[string]": {kind: "struct", count: 2, keys: ["db", "web"], is: {"#ReplicatedDB": 1, "#WebApp": 1}, files: ["env/prod.cue", "svc/base.cue", "svc/pay.cue"]}`,
+		`"services.[string].[string]": {kind: "struct", count: 2, keys: ["db", "web"], is: {"#ReplicatedDB": 1, "#WebApp": 1}, pattern: {match: "string", alias: "Name"}, files: ["env/prod.cue", "svc/base.cue", "svc/pay.cue"]}`,
 		// values that differ give examples; a lower count means "not in all"
 		`"services.[string].[string].replicas": {kind: "int", count: 2, examples: [3, 2]}`,
 		`"services.[string].[string].volume": {kind: "string", count: 1, value: "pay-data"}`,
@@ -90,7 +90,7 @@ func TestIndexShapes(t *testing.T) {
 	got := indexText(t, "testdata/shapes")
 	containsAll(t, got,
 		// a type given through a pattern applies to each of its fields
-		`"apps.[string]": {kind: "struct", count: 2, keys: ["web", "api"], is: ["#App"], files: ["shapes.cue"]}`,
+		`"apps.[string]": {kind: "struct", count: 2, keys: ["web", "api"], is: ["#App"], pattern: {match: "string", alias: "N"}, files: ["shapes.cue"]}`,
 		`usedAt: {"apps.[string]": 2, "workers.[string]": 1}`,
 		// each field goes to the pattern that its name matches
 		`"x.[=~\"^a\"]": {kind: "struct", keys: ["alpha"]`,
@@ -102,10 +102,30 @@ func TestIndexShapes(t *testing.T) {
 		`"config.db.host": {kind: "string", value: "db.local"`,
 		// a disjunction of definitions: each path is the type its value fits
 		`"task": {kind: "struct", is: ["#Job"], oneOf: ["#App", "#Job"], files: ["shapes.cue"]}`,
-		`"workers.[string]": {kind: "struct", count: 3, keys: ["front", "backup", "report"], is: {"#Job": 2, "#App": 1}, oneOf: ["#App", "#Job"], files: ["shapes.cue"]}`,
+		`"workers.[string]": {kind: "struct", count: 3, keys: ["front", "backup", "report"], is: {"#Job": 2, "#App": 1}, oneOf: ["#App", "#Job"], pattern: {match: "string", alias: "N"}, files: ["shapes.cue"]}`,
 		`"#Job": {files: ["shapes.cue"], fields: {"name": "string", "schedule": "string"}, usedAt: {"task": 1, "workers.[string]": 2}}`,
 		`"config.cache.ttlSeconds": {kind: "int", value: 60`,
 	)
+}
+
+// Patterns and the values computed from their labels are objects.
+func TestIndexPatternAliases(t *testing.T) {
+	containsAll(t, indexText(t, kbDir),
+		`pattern: {match: "string", alias: "Name"}`,
+		`"services.[string].[string].name": {kind: "string", count: 2, examples: ["db", "web"], label: {alias: "Name", pattern: "services.[string].[string]"}}`,
+	)
+	got := indexText(t, "testdata/shapes")
+	containsAll(t, got,
+		`"x.[=~\"^a\"]": {kind: "struct", keys: ["alpha"], pattern: {match: "=~\"^a\""}`,
+		// the value is an expression of the alias
+		`"queues.[string].id": {kind: "string", value: "queue-orders", label: {alias: "Q", pattern: "queues.[string]", expr: "\"queue-\\(Q)\""}}`,
+	)
+	// an inferred entry is not a pattern of the KB
+	for _, line := range strings.Split(got, "\n") {
+		if strings.Contains(line, "inferred: true") && strings.Contains(line, "pattern:") {
+			t.Errorf("an inferred entry has a pattern: %s", line)
+		}
+	}
 }
 
 // The elements of a list merge into one [int] entry.

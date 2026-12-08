@@ -73,6 +73,8 @@ Each entry has some of these fields:
 | `is` | The definitions that the paths are declared as, with the number of paths for each. For a disjunction, the definitions that the value agrees with. |
 | `oneOf` | The definitions of a disjunction, for example `#App \| #Job`. The path can be one of these types. |
 | `optional`, `required` | The constraint on the field. |
+| `pattern` | The pattern of the KB that the entry stands for: `match` is the constraint on the labels, `alias` is the name of the label. |
+| `label` | The value comes from the label of a pattern: `alias` is the name of the label, `pattern` is the entry of the pattern, `expr` is the expression. |
 | `inferred` | The paths are merged because they look the same. The KB has no pattern for them. |
 | `files` | The files that declare the paths. Only a struct has this field. |
 

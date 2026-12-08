@@ -113,6 +113,8 @@ type node struct {
 	optional bool
 	required bool
 	declared bool   // a file declares this path itself
+	alias    string // for a pattern: N in [N=string]
+	label    *labelRef
 	index    bool   // an element of a list: [0], [1], ...
 	wild     string // sPattern for [..], sDynamic for (..), else ""
 	kids     []*node
@@ -321,6 +323,11 @@ func isComposite(k cue.Kind) bool { return k&(cue.StructKind|cue.ListKind) != 0 
 // describe sets the kind, value and type of n from the evaluated value v.
 func describe(n *node, v cue.Value) {
 	k := v.IncompleteKind()
+	if k == cue.BottomKind {
+		// An error, as in the constraint of a pattern whose value uses
+		// the label: the paths it covers have the kinds.
+		return
+	}
 	n.kind = k.String()
 	if k == cue.StructKind {
 		return
@@ -465,6 +472,12 @@ func (ix *index) merge(sx *syntaxIndex) {
 		for _, d := range dc.oneOf {
 			n.oneOf = addUnique(n.oneOf, d)
 		}
+		if dc.alias != "" {
+			n.alias = dc.alias
+		}
+		if dc.label != nil {
+			n.label = dc.label
+		}
 		n.optional = n.optional || dc.optional
 		n.required = n.required || dc.required
 	}
@@ -527,7 +540,10 @@ type shape struct {
 	keys     []string // names of the merged paths, up to maxKeys
 	optional bool
 	required bool
-	inferred bool // merged because similar, not because of a pattern
+	inferred bool      // merged because similar, not because of a pattern
+	match    string    // for a pattern of the KB: its label constraint
+	alias    string    // for a pattern of the KB: N in [N=string]
+	label    *labelRef // the value is computed from a pattern's label
 	kids     []*shape
 }
 
@@ -540,6 +556,10 @@ func (sh *shaper) shape(n *node, depth int) *shape {
 	if n.typ != "" {
 		s.typed = 1
 	}
+	if n.wild == sPattern && n.declared {
+		s.match, s.alias = n.seg[1:len(n.seg)-1], n.alias
+	}
+	s.label = n.label
 	if n.kind != "" {
 		s.kinds = []string{n.kind}
 	}
@@ -791,7 +811,8 @@ func similar(kids []*shape, idx []int) bool {
 func (s *shape) template() *shape {
 	t := &shape{seg: s.seg, kinds: s.kinds, typ: s.typ, mixedTyp: s.mixedTyp,
 		files: append([]string(nil), s.files...), is: map[string]int{},
-		oneOf:    append([]string(nil), s.oneOf...),
+		oneOf: append([]string(nil), s.oneOf...),
+		match: s.match, alias: s.alias, label: s.label,
 		optional: s.optional, required: s.required, inferred: s.inferred}
 	for _, c := range s.kids {
 		t.kids = append(t.kids, c.template())
@@ -840,6 +861,12 @@ func (s *shape) merge(o *shape) {
 	}
 	for _, d := range o.oneOf {
 		s.oneOf = addUnique(s.oneOf, d)
+	}
+	if s.match == "" {
+		s.match, s.alias = o.match, o.alias
+	}
+	if s.label == nil {
+		s.label = o.label
 	}
 	s.optional = s.optional || o.optional
 	s.required = s.required || o.required
@@ -984,7 +1011,13 @@ func (s *shape) fields(count bool) []string {
 		}
 		parts = append(parts, "examples: ["+strings.Join(ex, ", ")+"]")
 	}
-	if s.typ != "" && !s.mixedTyp && s.typed == s.count {
+	if s.label != nil {
+		l := "label: {alias: " + q(s.label.alias) + ", pattern: " + q(s.label.pattern)
+		if s.label.expr != "" {
+			l += ", expr: " + q(s.label.expr)
+		}
+		parts = append(parts, l+"}")
+	} else if s.typ != "" && !s.mixedTyp && s.typed == s.count {
 		parts = append(parts, "type: "+q(s.typ))
 	}
 	if len(s.isOrder) > 0 {
@@ -1015,6 +1048,13 @@ func (s *shape) fields(count bool) []string {
 	}
 	if s.inferred {
 		parts = append(parts, "inferred: true")
+	}
+	if s.match != "" {
+		p := "pattern: {match: " + q(s.match)
+		if s.alias != "" {
+			p += ", alias: " + q(s.alias)
+		}
+		parts = append(parts, p+"}")
 	}
 	// The inverted index of files is kept for structs only: a field is
 	// found by a grep of its label in the files of its struct.
@@ -1076,8 +1116,24 @@ type decl struct {
 	sites    []site
 	is       []string // definitions the declared value is unified with
 	oneOf    []string // definitions of a disjunction the value is one of
+	alias    string   // for a pattern: N in [N=string]
+	label    *labelRef
 	optional bool
 	required bool
+}
+
+// labelRef says that a value is computed from the label of a pattern:
+// name: N in [N=string]: {name: N}.
+type labelRef struct {
+	alias   string // the alias of the pattern's label
+	pattern string // the key of the pattern
+	expr    string // the value, when it is more than the alias
+}
+
+// aliasScope is a pattern alias that the fields below the pattern can use.
+type aliasScope struct {
+	name    string
+	pattern []string
 }
 
 type syntaxIndex struct {
@@ -1086,7 +1142,8 @@ type syntaxIndex struct {
 	imports map[string][]string // import path → locs
 	impOrd  []string
 
-	rel string // current file
+	rel     string       // current file
+	aliases []aliasScope // pattern aliases in scope, innermost last
 }
 
 func newSyntaxIndex() *syntaxIndex {
@@ -1146,6 +1203,9 @@ func (ix *syntaxIndex) field(path []string, f *ast.Field) {
 	d := ix.get(sub, kind)
 
 	d.sites = append(d.sites, site{ix.loc(f.Pos())})
+	if r := ix.labelRefOf(f.Value); r != nil && d.label == nil {
+		d.label = r
+	}
 	for _, e := range embedsOf(f.Value) {
 		d.is = addUnique(d.is, e)
 	}
@@ -1159,10 +1219,56 @@ func (ix *syntaxIndex) field(path []string, f *ast.Field) {
 		d.required = true
 	}
 
+	// [N=string]: N is in scope in the value of the pattern.
+	if a := patternAlias(f.Label); a != "" {
+		d.alias = a
+		ix.aliases = append(ix.aliases, aliasScope{a, sub})
+		defer func() { ix.aliases = ix.aliases[:len(ix.aliases)-1] }()
+	}
 	for _, s := range structsOf(f.Value) {
 		ix.decls_(sub, s.Elts)
 	}
 	ix.lists(sub, f.Value)
+}
+
+// patternAlias returns N for the label [N=string], or "".
+func patternAlias(l ast.Label) string {
+	if ll, ok := l.(*ast.ListLit); ok && len(ll.Elts) == 1 {
+		if a, ok := ll.Elts[0].(*ast.Alias); ok {
+			return a.Ident.Name
+		}
+	}
+	return ""
+}
+
+// labelRefOf reports whether the value v uses the alias of a pattern in
+// scope, without looking into struct literals (their fields are indexed on
+// their own).
+func (ix *syntaxIndex) labelRefOf(v ast.Expr) *labelRef {
+	var ref *labelRef
+	ast.Walk(v, func(n ast.Node) bool {
+		if ref != nil {
+			return false
+		}
+		switch n := n.(type) {
+		case *ast.StructLit:
+			return false
+		case *ast.Ident:
+			for i := len(ix.aliases) - 1; i >= 0; i-- {
+				if a := ix.aliases[i]; a.name == n.Name {
+					ref = &labelRef{alias: a.name, pattern: key(a.pattern)}
+					break
+				}
+			}
+		}
+		return true
+	}, nil)
+	if ref != nil {
+		if e := summarize(v); e != ref.alias {
+			ref.expr = e
+		}
+	}
+	return ref
 }
 
 // lists indexes the list literals of a value at path: [...T] declares the
